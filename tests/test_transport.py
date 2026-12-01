@@ -33,7 +33,7 @@ def no_serve(monkeypatch):
     seen: list[dict] = []
     monkeypatch.setattr(server.mcp, "run", lambda **kw: seen.append(kw))
     monkeypatch.setattr(server, "_run_options", lambda: {"show_banner": False})
-    monkeypatch.setattr(server, "_sdk_logging", lambda: None)
+    monkeypatch.setattr(server, "_sdk_logging", lambda: None, raising=False)  # absent in 0.9.0
     monkeypatch.setattr(sys, "argv", ["meshbook-mcp"])
     monkeypatch.delenv("FASTMCP_TRANSPORT", raising=False)
     monkeypatch.setattr(fastmcp.settings, "transport", "stdio")
