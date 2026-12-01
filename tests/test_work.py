@@ -74,7 +74,9 @@ def test_list_tasks_filters_sort_and_paging(api):
     q = api.query(api.calls("GET", "/api/tasks")[0])
     assert q == {"limit": "3", "offset": "6", "projectId": P1, "assigneeId": U1,
                  "status": "Blocked", "sort": "priority"}
-    assert [t["priority"] for t in out["items"]] == ["Urgent", "Low", None]
+    # The server sorts (since 2026-10-19); meshbook-sdk 0.4.4 no longer
+    # re-sorts the page with rules of its own (critique C-33): its order is kept.
+    assert [t["priority"] for t in out["items"]] == ["Low", "Urgent", None]
     assert out["total"] == 40 and out["truncated"] is True and out["nextOffset"] == 9
     assert {"priority", "dueDate", "dueAt"} <= set(out["items"][0])
 

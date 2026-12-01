@@ -132,8 +132,9 @@ def test_ci_runs_the_contract_check_and_guards_the_tag():
     assert 'test "$TAG" = "$VER"' in ci
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert '"ruff>=0.17,<0.18"' in pyproject
-    floor = '"meshbook-sdk[agent]>=0.4.3,<0.5"'
-    assert floor in pyproject and '"fastmcp>=3,<4"' in pyproject
+    floor = '"meshbook-sdk[agent]>=0.4.4,<0.5"'
+    # fastmcp capped at the tested minor (critique C-31), not the whole major.
+    assert floor in pyproject and '"fastmcp>=3.4,<3.5"' in pyproject
     # 0.4.3: the notification write surface (mark_read, mark_unread, dismiss,
     # read_all, summary, notification_is_read) the 0.9.0 tools are built on.
     # CI's default spec and the README's dev install say the same floor.

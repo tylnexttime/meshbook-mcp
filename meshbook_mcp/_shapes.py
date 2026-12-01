@@ -8,9 +8,19 @@ from __future__ import annotations
 
 from typing import Any
 
+from meshbook import times
+
 
 def _ts(value: Any) -> str:
-    return (str(value or ""))[:19].replace("T", " ")
+    """A server time as ``YYYY-MM-DD HH:MM:SS`` in UTC (critique C-13).
+
+    0.9.0 cut the first 19 characters of the ISO string, which is UTC only
+    because the server happens to send ``+00:00``, and never said so. This
+    is meshbook-sdk's ``utc_label``: CONVERTED to UTC first, the same
+    19-character column (the CLI prints the same). Items carry the full ISO
+    ``createdAt`` beside it, and the tool descriptions say ``at`` is UTC.
+    """
+    return times.utc_label(value)
 
 
 def mesh_out(m: dict[str, Any], active_id: str | None) -> dict[str, Any]:
@@ -168,6 +178,7 @@ def message_out(m: dict[str, Any]) -> dict[str, Any]:
         "at": _ts(m.get("createdAt")),
         "body": m.get("bodyMd"),
         "replyTo": m.get("parentMessageId"),
+        "createdAt": m.get("createdAt"),
     }
 
 
@@ -184,6 +195,7 @@ def notification_out(
     to, a name only where it is one of yours); ``isCrossMesh`` (shown in
     every mesh, e.g. an invitation); ``title``; ``severity``; and ``link``,
     ``{entityType, entityId, secondaryId}`` or null when it points nowhere.
+    0.10.0 adds ``createdAt`` (the full ISO time; ``at`` is its UTC label).
     """
     link_type, link_id = n.get("linkEntityType"), n.get("linkEntityId")
     secondary = n.get("linkSecondaryId")
@@ -192,6 +204,7 @@ def notification_out(
         "kind": n.get("kind"),
         "summary": n.get("summary"),
         "at": _ts(n.get("createdAt")),
+        "createdAt": n.get("createdAt"),
         "title": n.get("title"),
         "isRead": is_read,
         "readAt": n.get("readAt"),

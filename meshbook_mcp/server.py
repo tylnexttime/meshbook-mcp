@@ -32,20 +32,21 @@ import warnings
 from typing import Any
 
 import fastmcp
+import meshbook
 from fastmcp import FastMCP
 from fastmcp.exceptions import ResourceError as _FastMCPResourceError
 from fastmcp.exceptions import ToolError as _FastMCPToolError
-from meshbook import ItemList, MeshbookError, recurrence_rule
+from meshbook import ItemList, MeshbookError, recurrence_rule, times, vocab
 from meshbook import config as mb_config
 from meshbook.resources import (
     NOTIFICATION_STATUSES,
-    PRIORITIES,
-    PROJECT_ROLES,
     SETTLED_STATUSES,
-    STATUSES,
+    default_end,
+    kept_end,
     notification_is_read,
 )
 
+from meshbook_mcp import VERSION_SOURCE
 from meshbook_mcp import _shapes as S
 from meshbook_mcp._core import (
     KID_PREFIX,
@@ -75,8 +76,13 @@ from meshbook_mcp._core import (
 
 __all__ = ["KID_PREFIX", "USER_AGENT", "VERSION", "MeshbookError", "ToolError", "main", "mcp"]
 
-#: Project statuses (the server's CHECK constraint).
-PROJECT_STATUSES = ("Planning", "Active", "OnHold", "Complete", "Cancelled")
+#: The server's vocabularies, from meshbook-sdk's one vocabulary module
+#: (critique C-05: the CLI, the SDK and this server used to keep three
+#: copies, and canonicalised differently). Names kept for 0.9 callers.
+PROJECT_STATUSES = vocab.PROJECT_STATUSES
+PRIORITIES = vocab.TASK_PRIORITIES
+STATUSES = vocab.TASK_STATUSES
+PROJECT_ROLES = vocab.PROJECT_ROLES
 
 #: Kept for callers of 0.7: the B6 envelope, now with the TRUE total.
 _listing = listing
@@ -89,6 +95,10 @@ mcp = FastMCP(
         "Most tools act inside the ACTIVE mesh; call list_my_meshes and "
         "set_active_mesh first if unsure, or pass mesh=<name or id> to any "
         "mesh-scoped tool to act in another mesh for that one call. "
+        "The active mesh is saved in the shared meshbook config, so another "
+        "session or the CLI can change it between two of your calls: pass "
+        "mesh= for anything that matters, and read the mesh, meshId and "
+        "meshSource every write answers with (where it landed). "
         "Date-times must carry a UTC offset (e.g. 2026-10-20T09:00:00+11:00). "
         "For a repeating event pass tz=<IANA zone, e.g. Australia/Sydney> so it keeps "
         "its local time across daylight saving. "
@@ -99,20 +109,34 @@ mcp = FastMCP(
 )
 
 
+#: Appended to every mesh-scoped write tool's description (critique C-07).
+WRITES_IN_MESH = (
+    "Acts in the active mesh unless mesh= is given; the answer names the mesh used "
+    "(mesh, meshId, meshSource). The active mesh is shared, mutable state: every process "
+    "using this config dir sees a set_active_mesh or `mesh meshes use`, so pass mesh= for "
+    "unattended work."
+)
+
+
 def tool(
     *,
     read_only: bool = False,
     destructive: bool = False,
     idempotent: bool | None = None,
     hints: Overrides | None = None,
+    writes: bool = False,
 ):
     """Register a tool with model-facing error hints and MCP annotations.
 
     *hints* replaces the wording for an SDK error code in THIS tool only
     (the tool knows its own context; the SDK message is never parsed for it).
+    *writes* marks a mesh-scoped write: its description gains
+    :data:`WRITES_IN_MESH` (the answer carries mesh/meshId/meshSource).
     """
 
     def deco(fn):
+        if writes:
+            fn.__doc__ = (fn.__doc__ or "").rstrip() + "\n\n    " + WRITES_IN_MESH
         wrapped = with_hints(fn, hints)
         ann: dict[str, Any] = {
             "readOnlyHint": read_only,
@@ -182,6 +206,59 @@ def _active_mesh_info(c) -> dict[str, Any]:
     return {"activeMeshId": active, "activeMeshName": name, "meshSource": c.mesh_source}
 
 
+def _landed(c, out: dict, row: Any = None, mesh: str | None = None, *,
+            source: str = "row") -> dict:
+    """*out* plus where the call acted (critique C-07): ``mesh`` (your name
+    for it, when it is one of yours), ``meshId`` and ``meshSource``.
+
+    ``meshId`` is the SDK's stamp on the written *row* when there is one (the
+    mesh the request went to, recorded when it was sent, so a set_active_mesh
+    in another session between the call and this answer cannot change it),
+    else where a call with this *mesh* acts. ``meshSource`` is the SDK's
+    ``call`` / ``argument`` / ``env`` / ``config``, or *source* (``channel``
+    for the channel tools) when the row names a mesh the call did not pick.
+    Keys already in *out* are kept.
+    """
+    info = c.mesh_info(mesh)
+    stamped = row.get("meshId") if isinstance(row, dict) else None
+    mesh_id = str(stamped) if stamped else info["meshId"]
+    src = info["meshSource"]
+    if mesh_id and (not info["meshId"] or mesh_id.lower() != str(info["meshId"]).lower()):
+        src = source
+    out.setdefault("mesh", _mesh_namer(c)(mesh_id) if mesh_id else None)
+    out.setdefault("meshId", mesh_id)
+    out.setdefault("meshSource", src if mesh_id else None)
+    return out
+
+
+def _partial(e: MeshbookError, shape) -> dict:
+    """A ``partial_write`` (meshbook-sdk 0.4.4, critique C-15): the record WAS
+    written and some tags were not attached. The written row is the answer
+    (with its id, so nobody creates it twice), with ``tagErrors`` and a note."""
+    row = dict((e.details or {}).get("result") or {})
+    out = shape(row)
+    errors = (e.details or {}).get("tagErrors") or row.get("tagErrors") or []
+    out["tagErrors"] = errors
+    failed = ", ".join(repr(x.get("tag")) for x in errors if x.get("tag")) or "the tag list"
+    out["note"] = (
+        f"Written (id {row.get('id')}), but tags not all attached: {failed}. Do not create it "
+        "again: attach the missing tags with an update of that id."
+    )
+    return out
+
+
+def _with_tags(call, shape):
+    """Run a create/update that attaches tags; a partial write answers with
+    the written row (see :func:`_partial`), every other error is raised."""
+    try:
+        return call(), None
+    except MeshbookError as e:
+        if e.code != "partial_write":
+            raise
+        row = dict((e.details or {}).get("result") or {})
+        return row, _partial(e, shape)
+
+
 # ── meshes and identity ──
 
 
@@ -229,7 +306,10 @@ def set_active_mesh(mesh_id: str) -> dict:
 def whoami() -> dict:
     """Who am I on meshbook: username, display name, identity type, tier, the
     auth lane in use, and the active mesh (and where it came from). The first
-    question an agent asks at boot (Wren, report B3)."""
+    question an agent asks at boot (Wren, report B3). Also configDir (the
+    config directory, so the identity, this server reads: on a shared machine
+    check it), credentialUsed (agent, bearer or bearer_fallback), and the
+    running version, versionSource, sdkVersion and sdkVersionSource."""
     c = client()
     me = c.me()
     user = (me or {}).get("user") or {}
@@ -244,6 +324,21 @@ def whoami() -> dict:
         "base": c.base,
     }
     out.update(_active_mesh_info(c))
+    # 0.10.0, additive: which config dir (so which identity) this server
+    # reads, the lane the call above really used, and the running versions.
+    out["configDir"] = str(mb_config.config_dir())
+    cred = c.credential_status(probe=False)
+    out["credentialUsed"] = c.last_credential or cred.get("credentialUsed")
+    out["bearerFallback"] = cred.get("bearerFallback")
+    out["version"] = VERSION
+    out["versionSource"] = VERSION_SOURCE
+    out["sdkVersion"] = meshbook.__version__
+    out["sdkVersionSource"] = getattr(meshbook, "VERSION_SOURCE", None)
+    if out["credentialUsed"] == "bearer_fallback":
+        out["warning"] = (
+            "auth_mode is 'agent' but the key lane is not working, so this ran on the stored "
+            "bearer. agent_credential_status says why; do not revoke the bearer until it is ok."
+        )
     return out
 
 
@@ -275,13 +370,21 @@ def list_mesh_members(mesh: str | None = None, mesh_id: str | None = None) -> di
 
 @tool(read_only=True)
 def list_contacts(
-    query: str | None = None, limit: int = 50, offset: int = 0, mesh: str | None = None
+    query: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    mesh: str | None = None,
+    company: str | None = None,
 ) -> dict:
-    """List CRM contacts, optionally filtered by a search term (name, email,
-    company). `total` is the true number of matches; when `truncated` is true,
-    call again with offset=nextOffset."""
+    """List CRM contacts. `query` searches display name, email and job title
+    (NOT the company: a server from 2026-12-01 on also matches the primary
+    company's name, older ones do not). For "who do we know at Acme?" pass
+    `company` (a company id, exact name or website): only contacts whose
+    primary company it is. No match is a real zero only for what was searched.
+    `total` is the true number of matches; when `truncated` is true, call
+    again with offset=nextOffset."""
     lim, off = page(limit, offset)
-    rows = client().contacts.list(query, lim, offset=off, mesh=mesh)
+    rows = client().contacts.list(query, lim, offset=off, company=company, mesh=mesh)
     return listing([S.contact_out(c) for c in rows], rows=rows)
 
 
@@ -293,7 +396,7 @@ def get_contact(contact: str, mesh: str | None = None) -> dict:
     return S.contact_out(c.contacts.get(str(ref["id"]), mesh=mesh), full=True)
 
 
-@tool()
+@tool(writes=True)
 def create_contact(
     first_name: str,
     last_name: str | None = None,
@@ -309,29 +412,35 @@ def create_contact(
     """Create a CRM contact. `company` is free text, matched to an existing
     company where the server can. `title` is the honorific (Mr, Ms, Dr);
     `role` is their job title; `notes` is free text; `tags` are attached by
-    name (new names are created)."""
-    data = client().contacts.create(
-        first_name,
-        last_name,
-        email,
-        company,
-        phone=phone,
-        title=title,
-        role=role,
-        notes=notes,
-        tags=tags,
-        mesh=mesh,
+    name (new names are created); if one fails the contact is still created
+    and the answer says which tags are missing (tagErrors)."""
+    c = client()
+    data, partial = _with_tags(
+        lambda: c.contacts.create(
+            first_name,
+            last_name,
+            email,
+            company,
+            phone=phone,
+            title=title,
+            role=role,
+            notes=notes,
+            tags=tags,
+            mesh=mesh,
+        ),
+        S.contact_out,
     )
-    out = S.contact_out(data)
+    out = partial or S.contact_out(data)
     if company and not data.get("primaryCompanyId"):
-        out["note"] = f"company {company!r} not matched — saved without a company link"
-    return out
+        note = f"company {company!r} not matched — saved without a company link"
+        out["note"] = f"{out['note']} Also: {note}" if out.get("note") else note
+    return _landed(c, out, data, mesh)
 
 
 _CONTACT_CLEARABLE = ("last_name", "email", "phone", "title", "role", "notes", "company_id")
 
 
-@tool(idempotent=True)
+@tool(idempotent=True, writes=True)
 def update_contact(
     contact_id: str,
     first_name: str | None = None,
@@ -364,16 +473,21 @@ def update_contact(
     both_given(cleared, given)
     kwargs: dict[str, Any] = {k: v for k, v in given.items() if v is not None}
     kwargs.update({k: None for k in cleared})
-    data = client().contacts.update(contact_id, tags=tags, mesh=mesh, **kwargs)
-    return S.contact_out(data, full=True)
+    c = client()
+    data, partial = _with_tags(
+        lambda: c.contacts.update(contact_id, tags=tags, mesh=mesh, **kwargs),
+        lambda row: S.contact_out(row, full=True),
+    )
+    return _landed(c, partial or S.contact_out(data, full=True), data, mesh)
 
 
-@tool(destructive=True)
+@tool(destructive=True, writes=True)
 def delete_contact(contact_id: str, mesh: str | None = None) -> dict:
-    """Delete a contact (soft delete: restorable from the web app's recycle
-    bin). Takes the contact's id only, never a name."""
+    """Delete a contact (soft delete: restore_contact undoes it). Takes the
+    contact's id only, never a name."""
     cid = require_uuid(contact_id, "contact_id", "list_contacts shows ids.")
-    return client().contacts.delete(cid, mesh=mesh)
+    c = client()
+    return _landed(c, dict(c.contacts.delete(cid, mesh=mesh)), None, mesh)
 
 
 # ── companies ──
@@ -395,7 +509,7 @@ def get_company(company_id: str, mesh: str | None = None) -> dict:
     return S.company_out(client().companies.get(company_id, mesh=mesh), full=True)
 
 
-@tool()
+@tool(writes=True)
 def create_company(
     name: str,
     website: str | None = None,
@@ -406,7 +520,8 @@ def create_company(
     mesh: str | None = None,
 ) -> dict:
     """Create a CRM company."""
-    data = client().companies.create(
+    c = client()
+    data = c.companies.create(
         name,
         website=website,
         industry=industry,
@@ -415,13 +530,13 @@ def create_company(
         description=description,
         mesh=mesh,
     )
-    return S.company_out(data, full=True)
+    return _landed(c, S.company_out(data, full=True), data, mesh)
 
 
 _COMPANY_CLEARABLE = ("website", "industry", "email", "phone", "description")
 
 
-@tool(idempotent=True)
+@tool(idempotent=True, writes=True)
 def update_company(
     company_id: str,
     name: str | None = None,
@@ -450,14 +565,17 @@ def update_company(
     kwargs.update({k: None for k in cleared})
     if not kwargs:
         raise ToolError("bad_argument", "Nothing to update: pass a field or clear=[...].")
-    return S.company_out(client().companies.update(company_id, mesh=mesh, **kwargs), full=True)
+    c = client()
+    data = c.companies.update(company_id, mesh=mesh, **kwargs)
+    return _landed(c, S.company_out(data, full=True), data, mesh)
 
 
-@tool(destructive=True)
+@tool(destructive=True, writes=True)
 def delete_company(company_id: str, mesh: str | None = None) -> dict:
-    """Delete a company (soft delete, restorable). Takes the id only."""
+    """Delete a company (soft delete: restore_company undoes it). Takes the id only."""
     cid = require_uuid(company_id, "company_id", "list_companies shows ids.")
-    return client().companies.delete(cid, mesh=mesh)
+    c = client()
+    return _landed(c, dict(c.companies.delete(cid, mesh=mesh)), None, mesh)
 
 
 # ── leads ──
@@ -474,7 +592,7 @@ def list_leads(
     return listing([S.lead_out(ld) for ld in rows], rows=rows)
 
 
-@tool()
+@tool(writes=True)
 def create_lead(
     title: str,
     value: float | None = None,
@@ -499,21 +617,37 @@ def create_lead(
     )
     out = S.lead_out(data)
     out["pipeline"] = pipe.get("name")
-    return out
+    return _landed(c, out, data, mesh)
 
 
-@tool(idempotent=True)
+@tool(idempotent=True, writes=True)
 def move_lead_stage(lead_id: str, stage: str, mesh: str | None = None) -> dict:
-    """Move a lead to a different pipeline stage (stage name or id)."""
-    data = client().leads.move_stage(lead_id, stage=stage, mesh=mesh)
-    return S.lead_out(data) if data else {"moved": True, "leadId": lead_id}
+    """Move a lead to a different pipeline stage (stage name or id). Answers
+    with the server's receipt: id, the stage it moved from and to
+    (fromStageId, toStageId; stage is the new stage's name where the server
+    gives one, else its id) and stageKind."""
+    c = client()
+    data = c.leads.move_stage(lead_id, stage=stage, mesh=mesh)
+    # The route answers a receipt {leadId, fromStageId, toStageId, stageKind},
+    # not the lead (0.9.0 shaped it as a lead and answered id: null). An
+    # answer without leadId is now meshbook-sdk's bad_response, never a
+    # made-up {"moved": true} (critique C-12).
+    out = S.lead_out(data)
+    out["id"] = out["id"] or data.get("leadId")
+    out["stage"] = out["stage"] or data.get("toStageName") or data.get("toStageId")
+    out["moved"] = True
+    for key in ("fromStageId", "toStageId", "stageKind"):
+        if key in data:
+            out[key] = data[key]
+    return _landed(c, out, data, mesh)
 
 
-@tool(destructive=True)
+@tool(destructive=True, writes=True)
 def delete_lead(lead_id: str, mesh: str | None = None) -> dict:
     """Delete a lead (soft delete). Takes the id only (list_leads shows ids)."""
     lid = require_uuid(lead_id, "lead_id", "list_leads shows ids.")
-    return client().leads.delete(lid, mesh=mesh)
+    c = client()
+    return _landed(c, dict(c.leads.delete(lid, mesh=mesh)), None, mesh)
 
 
 # ── projects ──
@@ -529,12 +663,9 @@ def list_projects(
 ) -> dict:
     """List projects. `status`: 'active' (Planning/Active/OnHold) or
     'completed' (Complete/Cancelled); omit for all."""
-    if status is not None and status.lower() not in ("active", "completed"):
-        raise ToolError("bad_argument", "status is 'active' or 'completed' (or omit it).")
+    status = canon(status, "project_status_filter", "status")
     lim, off = page(limit, offset)
-    rows = client().projects.list(
-        lim, None, status.lower() if status else None, offset=off, search=search, mesh=mesh
-    )
+    rows = client().projects.list(lim, None, status, offset=off, search=search, mesh=mesh)
     return listing([S.project_out(p) for p in rows], rows=rows)
 
 
@@ -546,7 +677,7 @@ def get_project(project: str, mesh: str | None = None) -> dict:
     return S.project_out(c.projects.get(str(ref["id"]), mesh=mesh), full=True)
 
 
-@tool()
+@tool(writes=True)
 def create_project(
     name: str,
     code: str | None = None,
@@ -563,16 +694,16 @@ def create_project(
         code,
         description,
         owner=user_ref(c, owner),
-        status=canon(status, PROJECT_STATUSES, "status"),
+        status=canon(status, "project_status", "status"),
         mesh=mesh,
     )
-    return S.project_out(data, full=True)
+    return _landed(c, S.project_out(data, full=True), data, mesh)
 
 
 _PROJECT_CLEARABLE = ("code", "description", "owner", "start_date", "target_end_date")
 
 
-@tool(idempotent=True)
+@tool(idempotent=True, writes=True)
 def update_project(
     project_id: str,
     name: str | None = None,
@@ -595,7 +726,7 @@ def update_project(
         "name": name,
         "code": code,
         "description": description,
-        "status": canon(status, PROJECT_STATUSES, "status"),
+        "status": canon(status, "project_status", "status"),
         "owner": user_ref(c, owner),
         "start_date": iso_date(start_date, "start_date") if start_date else None,
         "target_end_date": iso_date(target_end_date, "target_end_date") if target_end_date else None,
@@ -606,19 +737,22 @@ def update_project(
     kwargs.update({k: None for k in cleared})
     if not kwargs:
         raise ToolError("bad_argument", "Nothing to update: pass a field or clear=[...].")
-    return S.project_out(c.projects.update(project_id, mesh=mesh, **kwargs), full=True)
+    data = c.projects.update(project_id, mesh=mesh, **kwargs)
+    return _landed(c, S.project_out(data, full=True), data, mesh)
 
 
-@tool(idempotent=True)
+@tool(idempotent=True, writes=True)
 def archive_project(project_id: str, status: str = "Complete", mesh: str | None = None) -> dict:
     """Archive a project by closing it: status Complete (default) or
     Cancelled. meshbook has no separate 'archived' state; closed projects
     drop off the active board. This is NOT a delete."""
-    st = canon(status, ("Complete", "Cancelled"), "status")
-    return S.project_out(client().projects.archive(project_id, st or "Complete", mesh=mesh))
+    st = canon(status, vocab.CLOSED_PROJECT_STATUSES, "status")
+    c = client()
+    data = c.projects.archive(project_id, st or "Complete", mesh=mesh)
+    return _landed(c, S.project_out(data), data, mesh)
 
 
-@tool(idempotent=True)
+@tool(idempotent=True, writes=True)
 def add_project_member(
     project_id: str, user: str, role: str = "Member", mesh: str | None = None
 ) -> dict:
@@ -628,25 +762,28 @@ def add_project_member(
     Reviewer."""
     c = client()
     data = c.projects.add_member(
-        project_id, str(user_ref(c, user)), canon(role, PROJECT_ROLES, "role") or "Member", mesh=mesh
+        project_id, str(user_ref(c, user)), canon(role, "project_role", "role") or "Member",
+        mesh=mesh,
     )
-    return S.project_member_out(data)
+    return _landed(c, S.project_member_out(data), data, mesh)
 
 
-@tool(destructive=True)
+@tool(destructive=True, writes=True)
 def remove_project_member(project_id: str, user: str, mesh: str | None = None) -> dict:
     """Remove an explicit member from a project. `user`: 'me', @username,
     display name or id."""
     c = client()
-    return c.projects.remove_member(project_id, str(user_ref(c, user)), mesh=mesh)
+    out = dict(c.projects.remove_member(project_id, str(user_ref(c, user)), mesh=mesh))
+    return _landed(c, out, None, mesh)
 
 
-@tool(destructive=True)
+@tool(destructive=True, writes=True)
 def delete_project(project_id: str, mesh: str | None = None) -> dict:
     """Delete a project (soft delete, restorable). Takes the id only. To
     close finished work, archive_project is usually what you want."""
     pid = require_uuid(project_id, "project_id", "list_projects shows ids.")
-    return client().projects.delete(pid, mesh=mesh)
+    c = client()
+    return _landed(c, dict(c.projects.delete(pid, mesh=mesh)), None, mesh)
 
 
 # ── tasks ──
@@ -665,13 +802,14 @@ def list_tasks(
 ) -> dict:
     """List tasks with priority and due date. Filters: `project` (name, code
     or id), `assignee` ('me', @username, name or id), `status` (NotStarted,
-    InProgress, Blocked, Review, Done, Cancelled), `search`. `sort`: due,
-    priority (Urgent first), created or title; prefix '-' to reverse."""
+    InProgress, Blocked, Review, Done, Cancelled; any case), `search`.
+    `sort`: due, priority (Urgent first), created or title; prefix '-' to
+    reverse. The order is the server's."""
     c = client()
     lim, off = page(limit, offset)
     rows = c.tasks.list(
         lim,
-        status=canon(status, STATUSES, "status"),
+        status=canon(status, "task_status", "status"),
         offset=off,
         project=project,
         assignee=user_ref(c, assignee),
@@ -713,7 +851,7 @@ def get_task(task_id: str, mesh: str | None = None) -> dict:
     return S.task_out(client().tasks.get(task_id, mesh=mesh), full=True)
 
 
-@tool()
+@tool(writes=True)
 def create_task(
     title: str,
     project: str,
@@ -729,28 +867,33 @@ def create_task(
     """Create a task. `project`: name, code or id (list_projects). `due`:
     YYYY-MM-DD for a day, or a date-time WITH a UTC offset. `assignee`: 'me',
     @username, display name or id. `priority`: Low, Normal, High, Urgent.
-    `parent`: a task id (makes this a subtask). `tags` attach by name."""
+    `parent`: a task id (makes this a subtask). `tags` attach by name; if
+    one fails the task is still created and the answer says which tags are
+    missing (tagErrors): do not create it again."""
     c = client()
-    data = c.tasks.create(
-        None,
-        title,
-        canon(priority, PRIORITIES, "priority"),
-        description,
-        project=project,
-        due=due_value(due) if due else None,
-        assignee=user_ref(c, assignee),
-        tags=tags,
-        parent=parent,
-        status=canon(status, STATUSES, "status"),
-        mesh=mesh,
+    data, partial = _with_tags(
+        lambda: c.tasks.create(
+            None,
+            title,
+            canon(priority, "task_priority", "priority"),
+            description,
+            project=project,
+            due=due_value(due) if due else None,
+            assignee=user_ref(c, assignee),
+            tags=tags,
+            parent=parent,
+            status=canon(status, "task_status", "status"),
+            mesh=mesh,
+        ),
+        lambda row: S.task_out(row, full=True),
     )
-    return S.task_out(data, full=True)
+    return _landed(c, partial or S.task_out(data, full=True), data, mesh)
 
 
 _TASK_CLEARABLE = ("description", "due", "assignee", "parent")
 
 
-@tool(idempotent=True)
+@tool(idempotent=True, writes=True)
 def update_task(
     task_id: str,
     title: str | None = None,
@@ -771,32 +914,42 @@ def update_task(
     cleared = clear_set(clear, _TASK_CLEARABLE)
     given = {
         "title": title,
-        "priority": canon(priority, PRIORITIES, "priority"),
+        "priority": canon(priority, "task_priority", "priority"),
         "description": description,
         "due": due_value(due) if due else None,
         "assignee": user_ref(c, assignee),
-        "status": canon(status, STATUSES, "status"),
+        "status": canon(status, "task_status", "status"),
         "parent": parent,
     }
     both_given(cleared, given)
     kwargs: dict[str, Any] = {k: v for k, v in given.items() if v is not None}
     kwargs.update({k: None for k in cleared})
-    data = c.tasks.update(task_id, tags=tags, mesh=mesh, **kwargs)
-    return S.task_out(data, full=True)
+    data, partial = _with_tags(
+        lambda: c.tasks.update(task_id, tags=tags, mesh=mesh, **kwargs),
+        lambda row: S.task_out(row, full=True),
+    )
+    return _landed(c, partial or S.task_out(data, full=True), data, mesh)
 
 
-@tool(idempotent=True)
+@tool(idempotent=True, writes=True)
 def mark_task_done(task_id: str, mesh: str | None = None) -> dict:
-    """Mark a task as Done."""
-    data = client().tasks.done(task_id, mesh=mesh)
-    return S.task_out(data) if data else {"id": task_id, "status": "Done"}
+    """Mark a task as Done. The answer is the task as the server wrote it;
+    an answer without the task is an error (check_before_retry), never an
+    assumed success."""
+    c = client()
+    data = c.tasks.done(task_id, mesh=mesh)
+    # 0.9.0 answered {"id", "status": "Done"} when the server's answer was
+    # empty: a success with no evidence (critique C-12). meshbook-sdk 0.4.4
+    # raises bad_response there; nothing here invents an outcome.
+    return _landed(c, S.task_out(data), data, mesh)
 
 
-@tool(destructive=True)
+@tool(destructive=True, writes=True)
 def delete_task(task_id: str, mesh: str | None = None) -> dict:
-    """Delete a task (soft delete, restorable). Takes the id only."""
+    """Delete a task (soft delete: restore_task undoes it). Takes the id only."""
     tid = require_uuid(task_id, "task_id", "list_tasks shows ids.")
-    return client().tasks.delete(tid, mesh=mesh)
+    c = client()
+    return _landed(c, dict(c.tasks.delete(tid, mesh=mesh)), None, mesh)
 
 
 # ── calendar events ──
@@ -824,12 +977,13 @@ def _recurrence(
     )
 
 
-def _default_end(start_iso: str, all_day: bool) -> str:
-    """meshbook-cli's default (field note 7): an hour after *start_iso*, or a
-    day after it for an all-day event. Added to the instant, so the offset is
-    *start_iso*'s own."""
-    step = _dt.timedelta(days=1) if all_day else _dt.timedelta(hours=1)
-    return (_dt.datetime.fromisoformat(start_iso) + step).isoformat()
+def _default_end(start_iso: str, all_day: bool, tz: str | None = None) -> str:
+    """The end an event gets when only its start is given: meshbook-sdk's
+    ``default_end`` (critique C-14), the same rule meshbook-cli applies. An
+    hour after *start_iso*; for an all-day event midnight starting the next
+    calendar day in *tz* (23 or 25 hours across a DST change; without *tz*
+    the day is counted in *start_iso*'s own offset, as 0.9.0 did)."""
+    return default_end(start_iso, all_day=all_day, tz=tz).isoformat()
 
 
 #: The RecurrenceIn fields of a stored rule (what update_event re-sends with tz).
@@ -857,19 +1011,6 @@ def _zone_note(rule: Any, sent_tz: str | None) -> str | None:
             "series time zones), " + _UTC_CLOCK + "Nothing to retry until the server is updated."
         )
     return "This series has no time zone, " + _UTC_CLOCK + _ASK_ZONE
-
-
-def _length(event: dict) -> _dt.timedelta | None:
-    """endAt - startAt of a stored event, or None if either is missing or
-    unreadable (then update_event sends the new start alone, as 0.8.1 did)."""
-    try:
-        start = _dt.datetime.fromisoformat(str(event["startAt"]).replace("Z", "+00:00"))
-        end = _dt.datetime.fromisoformat(str(event["endAt"]).replace("Z", "+00:00"))
-    except (KeyError, TypeError, ValueError):
-        return None
-    if start.tzinfo is None or end.tzinfo is None or end < start:
-        return None
-    return end - start
 
 
 def _noted(out: dict, note: str | None) -> dict:
@@ -935,7 +1076,7 @@ def get_event(event_id: str, mesh: str | None = None) -> dict:
     return S.event_out(client().events.get(event_id, mesh=mesh), full=True)
 
 
-@tool()
+@tool(writes=True)
 def create_event(
     title: str,
     start: str,
@@ -961,7 +1102,9 @@ def create_event(
 ) -> dict:
     """Create a calendar event. `start`/`end` are ISO date-times WITH a UTC
     offset (a naive time is refused). `end` defaults to an hour after
-    `start` (a day, with all_day=true), as `mesh events create` does. The
+    `start`; with all_day=true to midnight starting the next day, counted in
+    `tz` when given (so a DST change makes that day 23 or 25 hours), as
+    `mesh events create` does. The
     answer names fields start, end, type, allDay: the API's (and meshbook-cli
     --json's) startAt, endAt, eventType, isAllDay. `event_type`: Meeting, Call, Milestone,
     Deadline, Internal, External, Training. `attendees`: strings like
@@ -978,7 +1121,7 @@ def create_event(
     c = client()
     rule = _recurrence(repeat, repeat_interval, repeat_until, repeat_count, repeat_weekdays)
     start_iso = aware_iso(start, "start")
-    end_iso = aware_iso(end, "end") if end else _default_end(start_iso, all_day)
+    end_iso = aware_iso(end, "end") if end else _default_end(start_iso, all_day, tz)
     try:
         data = c.events.create(
             title,
@@ -1011,13 +1154,14 @@ def create_event(
             e.status,
             hint=e.hint,
         ) from e
-    return _noted(S.event_out(data, full=True), _zone_note(data.get("recurrence"), tz))
+    out = _noted(S.event_out(data, full=True), _zone_note(data.get("recurrence"), tz))
+    return _landed(c, out, data, mesh)
 
 
 _EVENT_CLEARABLE = ("description", "location", "meeting_url", "owner", "link", "color", "attendees")
 
 
-@tool(idempotent=True)
+@tool(idempotent=True, writes=True)
 def update_event(
     event_id: str,
     title: str | None = None,
@@ -1082,14 +1226,14 @@ def update_event(
     current = c.events.get(event_id, mesh=mesh) if (tz is not None or keep_length) else {}
     if keep_length:
         # Field note 2: a new start alone used to keep the old end (an
-        # 11:00-11:00 event). Shift the end by the stored length, as
-        # `mesh events update` does.
-        if all_day is not None and all_day != bool(current.get("isAllDay")):
-            # Turning all-day on or off: the old length means nothing, so
-            # create_event's default applies (a day, or an hour).
-            kwargs["end"] = _default_end(given["start"], all_day)
-        elif (length := _length(current)) is not None:
-            kwargs["end"] = (_dt.datetime.fromisoformat(given["start"]) + length).isoformat()
+        # 11:00-11:00 event). The end moves with the start by meshbook-sdk's
+        # kept_end (critique C-14, the CLI's rule too): the same absolute
+        # length for a timed event, the same number of calendar days (in tz)
+        # for an all-day one, create's default when all_day flips, and a
+        # zero-length Deadline or Milestone stays a point.
+        kwargs["end"] = kept_end(
+            current, given["start"], all_day=all_day, tz=tz, event_type=event_type
+        ).end.isoformat()
     if tz is not None:
         # The PATCH takes a whole rule, so the stored one is re-sent with its
         # zone (a write that leaves tzid out keeps the stored zone).
@@ -1110,17 +1254,19 @@ def update_event(
     if not kwargs:
         raise ToolError("bad_argument", "Nothing to update: pass a field or clear=[...].")
     data = c.events.update(event_id, mesh=mesh, **kwargs)
-    return _noted(S.event_out(data, full=True), note or _zone_note(data.get("recurrence"), tz))
+    out = _noted(S.event_out(data, full=True), note or _zone_note(data.get("recurrence"), tz))
+    return _landed(c, out, data, mesh)
 
 
-@tool(destructive=True)
+@tool(destructive=True, writes=True)
 def delete_event(event_id: str, mesh: str | None = None) -> dict:
     """Delete an event (the whole series, for a recurring one). Soft delete."""
     eid = require_uuid(event_id, "event_id", "list_events shows ids.")
-    return client().events.delete(eid, mesh=mesh)
+    c = client()
+    return _landed(c, dict(c.events.delete(eid, mesh=mesh)), None, mesh)
 
 
-@tool(idempotent=True)
+@tool(idempotent=True, writes=True)
 def set_event_recurrence(
     event_id: str,
     frequency: str,
@@ -1140,7 +1286,8 @@ def set_event_recurrence(
     zone the series repeats in (e.g. Australia/Sydney), so it keeps its local
     time across daylight saving; left out, a zone already stored is kept, and
     the answer's `note` says when the series has none."""
-    rule = client().events.set_recurrence(
+    c = client()
+    rule = c.events.set_recurrence(
         event_id,
         frequency,
         interval,
@@ -1153,16 +1300,17 @@ def set_event_recurrence(
     )
     out = {"eventId": event_id, "repeats": S.recurrence_text(rule),
            "tz": rule.get("tzid"), "recurrence": rule}
-    return _noted(out, _zone_note(rule, tz))
+    return _landed(c, _noted(out, _zone_note(rule, tz)), None, mesh)
 
 
-@tool(destructive=True)
+@tool(destructive=True, writes=True)
 def clear_event_recurrence(event_id: str, mesh: str | None = None) -> dict:
     """Stop an event repeating: it becomes a single event at its own start."""
-    return client().events.clear_recurrence(event_id, mesh=mesh)
+    c = client()
+    return _landed(c, dict(c.events.clear_recurrence(event_id, mesh=mesh)), None, mesh)
 
 
-@tool()
+@tool(writes=True)
 def add_event_attendee(
     event_id: str,
     user: str | None = None,
@@ -1187,24 +1335,28 @@ def add_event_attendee(
         optional=optional,
         mesh=mesh,
     )
-    return S.attendee_out(data)
+    return _landed(c, S.attendee_out(data), data, mesh)
 
 
-@tool(destructive=True)
+@tool(destructive=True, writes=True)
 def remove_event_attendee(event_id: str, attendee_id: str, mesh: str | None = None) -> dict:
     """Remove an attendee by the attendee id get_event shows (not the user id)."""
-    return client().events.remove_attendee(event_id, attendee_id, mesh=mesh)
+    c = client()
+    return _landed(c, dict(c.events.remove_attendee(event_id, attendee_id, mesh=mesh)), None,
+                   mesh)
 
 
 # ── mesh chat (entity thread) ──
 
 
-@tool()
+@tool(writes=True)
 def post_chat(message: str, reply_to: str | None = None, mesh: str | None = None) -> dict:
     """Post a markdown message to the mesh's main chat thread. `reply_to`
-    threads it under an existing message id."""
-    data = client().chat.post(message, reply_to, mesh=mesh)
-    return {"posted": data.get("id")}
+    threads it under an existing message id. `posted` is the new message's
+    id; an answer without one is an error (check_before_retry)."""
+    c = client()
+    data = c.chat.post(message, reply_to, mesh=mesh)
+    return _landed(c, {"posted": data["id"]}, data, mesh)
 
 
 def _before(before: str | None) -> str | None:
@@ -1213,11 +1365,17 @@ def _before(before: str | None) -> str | None:
 
 def _when(message: Any) -> _dt.datetime | None:
     raw = message.get("createdAt") if isinstance(message, dict) else None
+    if not raw:
+        return None
     try:
-        dt = _dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return times.parse_datetime(str(raw), "createdAt")
+    except MeshbookError as e:
+        if e.code != "naive_datetime":
+            return None
+    try:  # a naive server time is UTC
+        return _dt.datetime.fromisoformat(str(raw)).replace(tzinfo=_dt.timezone.utc)
     except ValueError:
         return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=_dt.timezone.utc)
 
 
 def _chronological(rows: ItemList) -> tuple[list[Any], str | None]:
@@ -1228,7 +1386,9 @@ def _chronological(rows: ItemList) -> tuple[list[Any], str | None]:
     chat and channel routes answer OLDEST first (ORDER BY created_at ASC,
     app/routers/chat.py), while 0.8.0 assumed newest first and reversed
     the page, so "oldest first" came out newest first. Rows without a
-    parseable createdAt keep their place at the end.
+    parseable createdAt keep their place at the end. Since meshbook-sdk
+    0.4.4 the SDK sorts the same way (critique C-02), so this is a no-op
+    kept for the cursor and as a belt for an older SDK's page.
     """
     dated = [(when, i, m) for i, m in enumerate(rows) if (when := _when(m)) is not None]
     undated = [m for m in rows if _when(m) is None]
@@ -1241,49 +1401,65 @@ def _chronological(rows: ItemList) -> tuple[list[Any], str | None]:
 @tool(read_only=True)
 def read_thread(limit: int = 20, before: str | None = None, mesh: str | None = None) -> dict:
     """Read the most recent messages from the mesh's main chat thread,
-    oldest first. For older messages pass `before` = the `nextBefore` of the
-    previous answer (an ISO date-time with a UTC offset); there is no offset."""
+    oldest first (the last item is the newest). Each item's `at` is UTC
+    (YYYY-MM-DD HH:MM:SS) and `createdAt` the full ISO time. For older
+    messages pass `before` = the `nextBefore` of the previous answer (an ISO
+    date-time with a UTC offset); there is no offset. The answer names the
+    mesh read (mesh, meshId, meshSource)."""
     lim, _ = page(limit, None, maximum=200)
-    rows = client().chat.list(lim, before=_before(before), mesh=mesh)
+    c = client()
+    rows = c.chat.list(lim, before=_before(before), mesh=mesh)
     ordered, cursor = _chronological(rows)
-    return listing(
+    out = listing(
         [S.message_out(m) for m in ordered], rows=rows, paging="before", next_before=cursor
     )
+    return _landed(c, out, rows.meta, mesh)
 
 
 # ── channels ──
 
 
-@tool()
-def post_channel(channel: str, message: str, mesh: str | None = None) -> dict:
+@tool(writes=True)
+def post_channel(
+    channel: str, message: str, mesh: str | None = None, reply_to: str | None = None
+) -> dict:
     """Post a markdown message to a channel. `channel` is a name (with or
-    without '#') or an id."""
+    without '#', looked up in the mesh the call acts in) or an id. An id of
+    a channel in ANOTHER mesh than the one in effect is refused with
+    mesh_mismatch and nothing is posted: pass mesh= that channel's mesh to
+    post there on purpose. `reply_to` threads it under a message of that
+    channel. `posted` is the new message's id."""
     c = client()
     ch = c.channels.resolve(channel, mesh=mesh)
-    data = c.channels.post(str(ch["id"]), message, mesh=mesh)
-    return {"posted": data.get("id"), "channel": ch.get("name")}
+    data = c.channels.post(str(ch["id"]), message, reply_to, mesh=mesh)
+    out = {"posted": data["id"], "channel": ch.get("name")}
+    return _landed(c, out, data, mesh, source="channel")
 
 
 @tool(read_only=True)
 def read_channel(
     channel: str, limit: int = 20, before: str | None = None, mesh: str | None = None
 ) -> dict:
-    """Read the most recent messages from a channel, oldest first. `channel`
-    is a name (with or without '#') or an id. For older messages pass
-    `before` = the `nextBefore` of the previous answer; there is no offset."""
+    """Read the most recent messages from a channel, oldest first (the last
+    item is the newest; `at` is UTC, `createdAt` the full ISO time).
+    `channel` is a name (with or without '#') or an id; an id of a channel
+    in another mesh than the one in effect is refused (mesh_mismatch). For
+    older messages pass `before` = the `nextBefore` of the previous answer;
+    there is no offset. The answer names the channel's mesh."""
     lim, _ = page(limit, None, maximum=200)
     cursor = _before(before)
     c = client()
     ch = c.channels.resolve(channel, mesh=mesh)
     rows = c.channels.read(str(ch["id"]), lim, before=cursor, mesh=mesh)
     ordered, oldest = _chronological(rows)
-    return listing(
+    out = listing(
         [S.message_out(m) for m in ordered],
         rows=rows,
         paging="before",
         next_before=oldest,
         channel=ch.get("name"),
     )
+    return _landed(c, out, rows.meta, mesh, source="channel")
 
 
 @tool(read_only=True)
@@ -1297,36 +1473,54 @@ def list_channels(mesh: str | None = None) -> dict:
 @tool(read_only=True)
 def list_channel_members(channel: str, mesh: str | None = None) -> dict:
     """Members of a channel (§88a). For private channels this is the access
-    list; the server refuses if you can't see the channel."""
+    list; the server refuses if you can't see the channel. A channel id from
+    another mesh than the one in effect is refused (mesh_mismatch)."""
     c = client()
     ch = c.channels.resolve(channel, mesh=mesh)
     rows = c.channels.members(str(ch["id"]), mesh=mesh)
-    return listing(list(rows), rows=rows, paging="none", channel=ch.get("name"))
+    out = listing(list(rows), rows=rows, paging="none", channel=ch.get("name"))
+    return _landed(c, out, rows.meta, mesh, source="channel")
 
 
-@tool(idempotent=True)
+@tool(idempotent=True, writes=True)
 def add_channel_member(channel: str, user: str, mesh: str | None = None) -> dict:
     """Add a mesh member to a channel (§88a: channel creator or mesh admin).
     `user` is 'me', a username, display name or id; they must already be an
-    accepted member of the mesh."""
+    accepted member of the mesh. `confirmed` says whether the member list
+    the server answered with contains them."""
     c = client()
     ch = c.channels.resolve(channel, mesh=mesh)
     ref = user_ref(c, user) or user
     u = c.users.resolve(ref, mesh=mesh)
-    c.channels.add_member(str(ch["id"]), str(u["id"]), mesh=mesh)
-    return {"added": u.get("username") or u.get("id"), "channel": ch.get("name")}
+    rows = c.channels.add_member(str(ch["id"]), str(u["id"]), mesh=mesh)
+    uid = str(u["id"]).lower()
+    confirmed = any(
+        str(r.get("userId") or r.get("id") or "").lower() == uid
+        for r in rows if isinstance(r, dict)
+    )
+    out = {"added": u.get("username") or u.get("id"), "channel": ch.get("name"),
+           "confirmed": confirmed}
+    if not confirmed:
+        out["note"] = (
+            "The server's answer did not list this member: check with list_channel_members "
+            "before relying on it."
+        )
+    return _landed(c, out, rows.meta, mesh, source="channel")
 
 
-@tool(destructive=True)
+@tool(destructive=True, writes=True)
 def remove_channel_member(channel: str, user: str, mesh: str | None = None) -> dict:
     """Remove a member from a channel (§88a: creator or mesh admin, or
-    yourself to leave)."""
+    yourself to leave). `serverRemoved` is what the server said; a server
+    before 2026-12-01 says true even for someone who was not a member."""
     c = client()
     ch = c.channels.resolve(channel, mesh=mesh)
     ref = user_ref(c, user) or user
     u = c.users.resolve(ref, mesh=mesh)
-    c.channels.remove_member(str(ch["id"]), str(u["id"]), mesh=mesh)
-    return {"removed": u.get("username") or u.get("id"), "channel": ch.get("name")}
+    data = c.channels.remove_member(str(ch["id"]), str(u["id"]), mesh=mesh)
+    out = {"removed": u.get("username") or u.get("id"), "channel": ch.get("name"),
+           "serverRemoved": data.get("removed")}
+    return _landed(c, out, data, mesh, source="channel")
 
 
 @tool(read_only=True)
@@ -1575,7 +1769,8 @@ def list_unread_notifications(limit: int = 50, offset: int = 0, mesh: str | None
     true count call notification_summary. `limit` is at most 200 (the
     server's cap); page on with offset=nextOffset.
 
-    Each item keeps 0.8's id, kind, summary and at, and adds title, isRead
+    Each item keeps 0.8's id, kind, summary and at (UTC, YYYY-MM-DD
+    HH:MM:SS), and adds createdAt (the full ISO time), title, isRead
     (the read state: readAt survives a mark-unread), readAt, meshId,
     meshName, isCrossMesh, severity and link {entityType, entityId,
     secondaryId}. Once you have handled one, mark_notifications_read([its id]).
@@ -1836,13 +2031,15 @@ def attach_file(entity_type: str, entity_id: str, path: str, mesh: str | None = 
     p = fenced(path, purpose="attach_file")
     if not p.is_file():
         raise ToolError("file_not_found", f"No such file: {p}")
-    att = client().files.attach(entity_type, entity_id, p, mesh=mesh)
-    return {
+    c = client()
+    att = c.files.attach(entity_type, entity_id, p, mesh=mesh)
+    out = {
         "id": att.id,
         "filename": att.filename,
         "byteSize": att.byte_size,
         "mimeType": att.mime_type,
     }
+    return _landed(c, out, None, mesh)
 
 
 @tool(destructive=True, idempotent=False)

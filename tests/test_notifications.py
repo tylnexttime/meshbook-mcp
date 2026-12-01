@@ -26,7 +26,8 @@ MODES = ("old", "fixed")
 
 #: 0.8's keys: a caller that read them must still find them, unchanged.
 OLD_KEYS = ("id", "kind", "summary", "at")
-NEW_KEYS = ("title", "isRead", "readAt", "meshId", "meshName", "isCrossMesh", "severity", "link")
+NEW_KEYS = ("title", "isRead", "readAt", "meshId", "meshName", "isCrossMesh", "severity", "link",
+            "createdAt")  # createdAt: 0.10.0 (critique C-13)
 
 
 def _fake(monkeypatch, mode: str = "old", **kw) -> FakeNotificationServer:

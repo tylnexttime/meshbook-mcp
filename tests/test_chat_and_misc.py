@@ -9,7 +9,10 @@ import re
 from meshbook_mcp import server
 from tests._fakes import CH1, MESH, MESH2, U2, ok, ok_list
 
-CHANNELS = [{"id": CH1, "name": "general", "channelType": "group", "isPrivate": False}]
+# The server's channel rows always carry meshId; meshbook-sdk 0.4.4 checks a
+# channel id against the call's mesh with it (critique C-01).
+CHANNELS = [{"id": CH1, "name": "general", "channelType": "group", "isPrivate": False,
+             "meshId": MESH}]
 USERS = ok_list([{"id": U2, "username": "wren", "displayName": "Wren"}])
 
 
@@ -22,7 +25,8 @@ def test_post_channel(api):
     _channels(api)
     api.add("POST", f"/api/channels/{CH1}/messages", ok({"id": "m-1"}))
     out = server.post_channel("#General", "hi all")
-    assert out == {"posted": "m-1", "channel": "general"}
+    assert out == {"posted": "m-1", "channel": "general", "mesh": "Tyl Mesh", "meshId": MESH,
+                   "meshSource": "config"}
     assert api.body() == {"bodyMd": "hi all"}
 
 
@@ -30,7 +34,9 @@ def test_channel_membership(api):
     _channels(api)
     api.add("GET", "/api/users", USERS)
     api.add("POST", f"/api/channels/{CH1}/members", ok_list([{"userId": U2}]))
-    assert server.add_channel_member("general", "@wren") == {"added": "wren", "channel": "general"}
+    out = server.add_channel_member("general", "@wren")
+    assert (out["added"], out["channel"], out["confirmed"]) == ("wren", "general", True)
+    assert out["meshId"] == MESH
     assert api.body() == {"userId": U2}
     api.add("DELETE", f"/api/channels/{CH1}/members/{U2}", ok({"removed": True}))
     assert server.remove_channel_member("general", "Wren")["removed"] == "wren"

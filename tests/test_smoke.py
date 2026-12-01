@@ -163,7 +163,8 @@ def test_set_active_mesh_persists(api):
 def test_post_chat_wire_shape(api):
     api.add("POST", f"/api/entities/mesh/{MESH}/chat", ok({"id": "msg-1"}))
     out = server.post_chat("hello", reply_to="msg-0")
-    assert out == {"posted": "msg-1"}
+    # 0.10.0: where it landed is added (critique C-07); "posted" is unchanged.
+    assert out == {"posted": "msg-1", "mesh": "Tyl Mesh", "meshId": MESH, "meshSource": "config"}
     assert api.last.get_method() == "POST"
     assert api.body() == {"bodyMd": "hello", "parentMessageId": "msg-0"}
 
@@ -208,9 +209,13 @@ def test_create_lead_defaults_pipeline_and_stage(api):
 
 def test_move_lead_stage_resolves_name(api):
     api.add("GET", "/api/pipelines", PIPELINES)
-    api.add("POST", "/api/leads/lead-1/move-stage", ok({"id": "lead-1", "stageName": "Won"}))
+    # The route's real answer is a receipt (app/routers/leads.py), not the
+    # lead: 0.9.0 shaped it as a lead and answered id: null (critique C-12).
+    api.add("POST", "/api/leads/lead-1/move-stage", ok({
+        "leadId": "lead-1", "fromStageId": "s-1", "toStageId": "s-2", "stageKind": "won"}))
     out = server.move_lead_stage("lead-1", "won")
-    assert out["stage"] == "Won"
+    assert out["id"] == "lead-1" and out["moved"] is True
+    assert out["stage"] == "s-2" and out["fromStageId"] == "s-1" and out["stageKind"] == "won"
     assert api.body() == {"stageId": "s-2"}
 
 

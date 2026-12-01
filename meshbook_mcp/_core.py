@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any, TypeVar
 
-from meshbook import Client, ItemList, MeshbookError
+from meshbook import Client, ItemList, MeshbookError, times, vocab
 from meshbook import config as mb_config
 from meshbook import safe_filename as _sdk_safe_filename
 
@@ -172,8 +172,8 @@ _REPLACE: dict[str, Callable[[MeshbookError], str]] = {
         "An earlier enroll or register was interrupted and left an unconfirmed agent key "
         "beside the meshbook config. Tool calls try that key first and keep it if the server "
         "accepted it; agent_credential_status shows whether it matches. Until it is settled "
-        "(meshbook-sdk: agent.recover_pending() or agent.discard_pending(); this server "
-        "has no tool for that yet), a new enroll or register is refused."
+        "with recover_pending_agent_key (keep it, if the server took it) or "
+        "discard_pending_agent_key (drop it), a new enroll or register is refused."
     ),
     "duplicate_event": lambda e: (
         "An event with that title already starts at that time in this mesh (list_events "
@@ -191,6 +191,8 @@ _REPLACE: dict[str, Callable[[MeshbookError], str]] = {
 _APPEND_BY_CODE: dict[str, str] = {
     "mesh_not_found": "list_my_meshes shows the meshes you can use.",
     "mesh_ambiguous": "Pass the mesh id instead (list_my_meshes).",
+    "company_not_found": "list_companies shows the companies of this mesh.",
+    "company_ambiguous": "Pass the company id instead (list_companies).",
 }
 
 #: Otherwise, by the SDK's stable hint (meshbook.errors.HINT_MEANINGS).
@@ -217,6 +219,23 @@ _APPEND_BY_HINT: dict[str, str] = {
     "use_username": "Pass the @username instead.",
     "create_in_web_app": "Create it in the meshbook web app first.",
     "fix_base_url": "Set MESHBOOK_BASE to the https apex (https://meshbook.org) or unset it.",
+    # meshbook-sdk 0.4.4 (critique C-01): a channel id from another mesh than
+    # the one this call acts in, refused locally (nothing sent) or by a
+    # server from 2026-12-01 on (409). Never retried in the other mesh.
+    "match_mesh": (
+        "Nothing was sent. Use a channel of the mesh you meant (by #name), or, if the "
+        "channel's own mesh is the one you mean, pass mesh=<that mesh> explicitly."
+    ),
+    # meshbook-sdk 0.4.4 (critique C-06): today's production server fails on
+    # every before= cursor; the newest page works.
+    "before_cursor_failed": (
+        "Older pages cannot be read until the server is fixed: read without before= for "
+        "the newest page and say that the older history is unreachable for now. Retrying "
+        "the same cursor will fail the same way."
+    ),
+    "repair_partial_write": (
+        "The record WAS written: do not create it again; repair it by its id."
+    ),
     # meshbook-sdk 0.4.2: a registry route answered with FastAPI's bare 404
     # (or a 405). The code stays http_error and the message "Not Found".
     "server_too_old": (
@@ -460,15 +479,19 @@ def aware_iso(value: str, field: str) -> str:
     text = str(value or "").strip()
     if not text:
         raise ToolError("bad_argument", f"{field} is empty.")
-    parse = text[:-1] + "+00:00" if text[-1] in "Zz" else text
+    # meshbook-sdk's parser (0.4.4): Z, +HH:MM, +HHMM and +HH on every
+    # supported Python. 0.9.0 used fromisoformat, which on Python 3.10
+    # refused '+1100' as "not ISO 8601" (critique C-34).
     try:
-        dt = _dt.datetime.fromisoformat(parse)
-    except ValueError:
+        dt = times.parse_datetime(text, field)
+    except MeshbookError as e:
+        if e.code == "naive_datetime":
+            raise ToolError(
+                "naive_datetime", f"{field}={value!r} has no UTC offset. {_OFFSET_HINT}"
+            ) from None
         raise ToolError(
             "bad_datetime", f"{field}={value!r} is not an ISO 8601 date-time. {_OFFSET_HINT}"
         ) from None
-    if dt.tzinfo is None or dt.utcoffset() is None:
-        raise ToolError("naive_datetime", f"{field}={value!r} has no UTC offset. {_OFFSET_HINT}")
     return dt.isoformat()
 
 
@@ -493,20 +516,17 @@ def due_value(value: str) -> str:
     return aware_iso(text, "due")
 
 
-def canon(value: str | None, choices: Sequence[str], field: str) -> str | None:
-    """Case/space/underscore-insensitive match into a server vocabulary."""
-    if value is None:
-        return None
+def canon(value: str | None, choices: Sequence[str] | str, field: str) -> str | None:
+    """*value* in the server's own spelling: meshbook-sdk's ``vocab.canon``
+    (case, spaces, ``_`` and ``-`` ignored; the SDK's aliases apply when
+    *choices* is a vocabulary NAME such as ``"task_status"``).
 
-    def fold(s: str) -> str:
-        return re.sub(r"[\s_-]+", "", s).casefold()
-
-    hit = {fold(c): c for c in choices}.get(fold(str(value)))
-    if hit is None:
-        raise ToolError(
-            "bad_argument", f"{field} must be one of {', '.join(choices)}, got {value!r}."
-        )
-    return hit
+    One rule for the SDK, the CLI and this server (critique C-05: 0.9.0 had
+    its own copy, and the three clients canonicalised differently). An
+    unknown value is ``bad_argument`` (hint ``fix_argument``, details
+    ``{field, allowed, got}``) before anything is sent.
+    """
+    return vocab.canon(value, choices, field)
 
 
 def clear_set(clear: Sequence[str] | None, allowed: Sequence[str]) -> set[str]:

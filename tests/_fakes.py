@@ -122,8 +122,16 @@ class Router:
                 out.append(r)
         return out
 
+    #: The mesh-list read a tool makes AFTER its call to name the mesh in its
+    #: answer (meshbook-mcp 0.10.0, critique C-07). ``last``, ``body()`` and
+    #: ``query()`` skip it, so they keep meaning "the request the tool made".
+    NAMING = ("GET", "/api/meshes")
+
     @property
     def last(self) -> Any:
+        for r in reversed(self.requests):
+            if (r.get_method(), urllib.parse.urlsplit(r.get_full_url()).path) != self.NAMING:
+                return r
         return self.requests[-1]
 
     def body(self, req: Any = None) -> Any:

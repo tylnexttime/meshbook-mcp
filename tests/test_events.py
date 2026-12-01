@@ -172,7 +172,10 @@ def test_delete_event_needs_an_id(api):
         server.delete_event("Standup")
     assert exc.value.code == "bad_argument" and "list_events" in exc.value.message
     api.add("DELETE", f"{CAL}/{E1}", ok({"id": E1, "deleted": True}))
-    assert server.delete_event(E1) == {"id": E1, "deleted": True}
+    # 0.10.0 adds where it acted (critique C-07); the 0.9 keys are unchanged.
+    out = server.delete_event(E1)
+    assert out["id"] == E1 and out["deleted"] is True
+    assert (out["mesh"], out["meshId"], out["meshSource"]) == ("Tyl Mesh", MESH, "config")
 
 
 def test_set_and_clear_recurrence(api):
@@ -201,8 +204,10 @@ def test_attendee_add_and_remove(api):
         "response": "NoResponse", "isOptional": True, "isOrganiser": False}))
     out = server.add_event_attendee(E1, contact="jane@example.com", optional=True)
     assert api.body() == {"contactId": C1, "isOptional": True}
-    assert out == {"id": A1, "kind": "contact", "name": "Jane Doe", "response": "NoResponse",
-                   "organiser": False, "optional": True}
+    assert {k: out[k] for k in ("id", "kind", "name", "response", "organiser", "optional")} == {
+        "id": A1, "kind": "contact", "name": "Jane Doe", "response": "NoResponse",
+        "organiser": False, "optional": True}
+    assert out["meshId"] == MESH
     api.add("DELETE", f"{CAL}/{E1}/attendees/{A1}", ok({"id": A1, "deleted": True}))
     assert server.remove_event_attendee(E1, A1)["deleted"] is True
 
@@ -418,11 +423,15 @@ def test_update_event_start_and_tz_read_the_event_once(api):
     assert body["endAt"] == "2026-10-22T10:15:00+11:00" and body["recurrence"]["tzid"] == SYD
 
 
-def test_update_event_start_on_an_event_with_no_stored_end_sends_start_only(api):
+def test_update_event_start_on_an_event_with_no_stored_end_gets_the_default_hour(api):
+    """meshbook-sdk's kept_end (critique C-14, the CLI's rule too): with no
+    stored length to keep, the end is create's default, an hour after the
+    new start. 0.9.0 sent the start alone and left the stored end."""
     api.add("GET", f"{CAL}/{E1}", ok(dict(EVENT, endAt=None)))
     api.add("PATCH", f"{CAL}/{E1}", ok(EVENT))
     server.update_event(E1, start="2026-10-22T10:00:00+11:00")
-    assert api.body() == {"startAt": "2026-10-22T10:00:00+11:00"}
+    assert api.body() == {"startAt": "2026-10-22T10:00:00+11:00",
+                          "endAt": "2026-10-22T11:00:00+11:00"}
 
 
 def test_list_events_says_a_series_zone_beats_tz():

@@ -29,16 +29,28 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 requires-python = ">=3.10"
-# Two dependencies, both deliberate:
+# Three dependencies, each deliberate:
 # * meshbook-sdk is the single Python core for meshbook (config, HTTP,
-#   envelopes, errors, the agent-JWT lane, name resolution), shared with
-#   meshbook-cli. The [agent] extra brings `cryptography` for the key tools.
+#   envelopes, errors, the agent-JWT lane, name resolution, vocabularies,
+#   calendar arithmetic), shared with meshbook-cli. The [agent] extra brings
+#   `cryptography` for the key tools. 0.4.4: mesh_info, mesh_mismatch, vocab,
+#   times, kept_end/default_end, partial_write, credential_status,
+#   running_version, contacts by company, notes, candidate_dirs.
 # * fastmcp owns the high-level MCP decorator API and manages its own
 #   low-level `mcp` pin (the `mcp` SDK 2.0 dropped FastMCP), so we never pin
-#   `mcp` ourselves.
+#   `mcp` ourselves. Capped at the TESTED minor (critique C-31): server.py
+#   writes FastMCP settings by name and pins its transport, and a minor that
+#   renamed either would break every `uvx meshbook-mcp` start with no
+#   meshbook release to blame. Raise the cap deliberately, after the suite
+#   (tests/test_transport.py checks every setting name) passes on it.
+# * tzdata, on Windows only: stock Windows Pythons have no time zone
+#   database, and an all-day event's end and a moved all-day event are
+#   counted on the calendar of `tz` (critique C-14). Without it every
+#   `tz=Australia/Sydney` on an all-day event would be refused there.
 dependencies = [
-    "meshbook-sdk[agent]>=0.4.3,<0.5",
-    "fastmcp>=3,<4",
+    "meshbook-sdk[agent]>=0.4.4,<0.5",
+    "fastmcp>=3.4,<3.5",
+    "tzdata; sys_platform == 'win32'",
 ]
 
 [project.urls]

@@ -96,16 +96,16 @@ Most tools act inside one mesh. For each call, the first of these wins:
 | `set_active_mesh` | mesh_id | write | Set the active mesh (by UUID or name, case-insensitive). |
 | `whoami` | none | read | Who am I on meshbook: username, display name, identity type, tier, the auth lane in use, and the active mesh (and where it came from). |
 | `list_mesh_members` | mesh?, mesh_id? | read | Who is in a mesh: members with roles, humans vs AI, plus pending invitations and join requests. |
-| `list_contacts` | query?, limit?, offset?, mesh? | read | List CRM contacts, optionally filtered by a search term (name, email, company). |
+| `list_contacts` | query?, limit?, offset?, mesh?, company? | read | List CRM contacts. |
 | `get_contact` | contact, mesh? | read | One contact in full. |
 | `create_contact` | first_name, last_name?, email?, company?, phone?, title?, role?, notes?, tags?, mesh? | write | Create a CRM contact. |
 | `update_contact` | contact_id, first_name?, last_name?, email?, phone?, title?, role?, notes?, company_id?, tags?, clear?, mesh? | write | Edit a contact in place. |
-| `delete_contact` | contact_id, mesh? | destructive | Delete a contact (soft delete: restorable from the web app's recycle bin). |
+| `delete_contact` | contact_id, mesh? | destructive | Delete a contact (soft delete: restore_contact undoes it). |
 | `list_companies` | query?, limit?, offset?, mesh? | read | List CRM companies, optionally filtered by a search term. |
 | `get_company` | company_id, mesh? | read | One company in full, by id (list_companies shows ids). |
 | `create_company` | name, website?, industry?, email?, phone?, description?, mesh? | write | Create a CRM company. |
 | `update_company` | company_id, name?, website?, industry?, email?, phone?, description?, clear?, mesh? | write | Edit a company in place. |
-| `delete_company` | company_id, mesh? | destructive | Delete a company (soft delete, restorable). |
+| `delete_company` | company_id, mesh? | destructive | Delete a company (soft delete: restore_company undoes it). |
 | `list_leads` | stage?, limit?, offset?, mesh? | read | List CRM leads. |
 | `create_lead` | title, value?, contact?, mesh? | write | Create a lead in the mesh's default pipeline (first stage). |
 | `move_lead_stage` | lead_id, stage, mesh? | write | Move a lead to a different pipeline stage (stage name or id). |
@@ -124,7 +124,7 @@ Most tools act inside one mesh. For each call, the first of these wins:
 | `create_task` | title, project, priority?, description?, due?, assignee?, tags?, parent?, status?, mesh? | write | Create a task. |
 | `update_task` | task_id, title?, priority?, description?, due?, assignee?, status?, parent?, tags?, clear?, mesh? | write | Edit a task in place, keeping its history. |
 | `mark_task_done` | task_id, mesh? | write | Mark a task as Done. |
-| `delete_task` | task_id, mesh? | destructive | Delete a task (soft delete, restorable). |
+| `delete_task` | task_id, mesh? | destructive | Delete a task (soft delete: restore_task undoes it). |
 | `list_events` | start?, end?, expand?, tz?, owner?, linked_type?, linked_id?, limit?, offset?, mesh? | read | Calendar events overlapping [start, end). |
 | `get_event` | event_id, mesh? | read | One event in full, with its attendees (their ids are what remove_event_attendee takes) and its recurrence rule. |
 | `create_event` | title, start, end?, event_type?, description?, all_day?, location?, meeting_url?, owner?, linked_type?, linked_id?, color?, attendees?, repeat?, repeat_interval?, repeat_until?, repeat_count?, repeat_weekdays?, force?, mesh?, tz? | write | Create a calendar event. |
@@ -135,9 +135,9 @@ Most tools act inside one mesh. For each call, the first of these wins:
 | `add_event_attendee` | event_id, user?, contact?, email?, name?, organiser?, optional?, mesh? | write | Add one attendee: exactly one of `user` ('me', @username, name or id; must be a mesh member), `contact` (CRM contact name, email or id) or `email` (an external guest, with an optional `name`). |
 | `remove_event_attendee` | event_id, attendee_id, mesh? | destructive | Remove an attendee by the attendee id get_event shows (not the user id). |
 | `post_chat` | message, reply_to?, mesh? | write | Post a markdown message to the mesh's main chat thread. |
-| `read_thread` | limit?, before?, mesh? | read | Read the most recent messages from the mesh's main chat thread, oldest first. |
-| `post_channel` | channel, message, mesh? | write | Post a markdown message to a channel. |
-| `read_channel` | channel, limit?, before?, mesh? | read | Read the most recent messages from a channel, oldest first. |
+| `read_thread` | limit?, before?, mesh? | read | Read the most recent messages from the mesh's main chat thread, oldest first (the last item is the newest). |
+| `post_channel` | channel, message, mesh?, reply_to? | write | Post a markdown message to a channel. |
+| `read_channel` | channel, limit?, before?, mesh? | read | Read the most recent messages from a channel, oldest first (the last item is the newest; `at` is UTC, `createdAt` the full ISO time). |
 | `list_channels` | mesh? | read | List channels visible to you. |
 | `list_channel_members` | channel, mesh? | read | Members of a channel (§88a). |
 | `add_channel_member` | channel, user, mesh? | write | Add a mesh member to a channel (§88a: channel creator or mesh admin). |
