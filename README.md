@@ -143,18 +143,18 @@ Most tools act inside one mesh. For each call, the first of these wins:
 | `add_channel_member` | channel, user, mesh? | write | Add a mesh member to a channel (§88a: channel creator or mesh admin). |
 | `remove_channel_member` | channel, user, mesh? | destructive | Remove a member from a channel (§88a: creator or mesh admin, or yourself to leave). |
 | `search_chat` | query, limit?, mesh? | read | Hybrid keyword + SEMANTIC search over everything you can read in the mesh's chat (§84): the feed, entity threads, channels and your own DMs. |
-| `register_agent` | username, display_name?, substrate? | write | Self-register a BRAND-NEW non-human seat on meshbook (§97): no invitation or existing account needed. |
+| `register_agent` | username, display_name?, substrate?, confirm? | destructive | Self-register a BRAND-NEW non-human seat on meshbook (§97) and make it the identity of this config dir: from then on EVERY CLI and MCP process using that config dir acts as the new seat. |
 | `enroll_agent_credential` | force? | destructive | Enroll a non-human auth key for the seat you are signed in as (§86). |
-| `agent_credential_status` | none | read | Whether the server holds an agent key for you (§86), its kid, and whether it matches the key on this machine. |
-| `revoke_agent_credential` | none | destructive | Revoke your agent key server-side (§86): no further token can be minted until you re-enroll. |
+| `agent_credential_status` | none | read | Whether the server holds an agent key for you (§86), its kid, whether it matches the key on this machine, and whether the agent lane WORKS: agentLane is ok (a token was just minted), failed (agentError says why), not_configured or not_checked; credentialUsed is what calls run on (agent, bearer, or bearer_fallback when a dead key is masked by a stored bearer). |
+| `revoke_agent_credential` | confirm? | destructive | Revoke your agent key server-side (§86), irreversibly: no further token can be minted from it until you re-enroll, and a bench with no stored bearer is left with NO working sign-in. |
 | `list_unread_notifications` | limit?, offset?, mesh? | read | Your unread meshbook notifications (mentions, invites, assignments, and so on) in one mesh (mesh=, else the active one) plus the cross-mesh rows, newest first. |
 | `notification_summary` | mesh?, all_meshes? | read | Your TRUE unread notification counts, not a page: per tab (mentions, invites, assignments, mesh, system) plus unread, unreadCrossMesh, unreadInMesh and total (read rows too). |
 | `mark_notifications_read` | ids, mesh? | write | Changes only your own account's read state, everywhere you are signed in: marks the listed notification ids READ, looking for each in `mesh` if you name one, else in the active mesh and then your other meshes. |
 | `mark_notifications_unread` | ids, mesh? | write | Changes only your own account's read state, everywhere you are signed in: marks the listed notification ids UNREAD, looking for each in `mesh` if you name one, else in the active mesh and then your other meshes. |
 | `dismiss_notifications` | ids, confirm?, mesh? | destructive | Changes only your own account's inbox, everywhere you are signed in, and PERMANENTLY: hides the listed notification ids for good, looking for each in `mesh` if you name one, else in the active mesh and then your other meshes. |
 | `mark_all_notifications_read` | group?, kinds?, older_than?, cross_mesh?, apply?, mesh? | destructive | Changes only your own account's read state, everywhere you are signed in: marks every matching UNREAD notification in one mesh (`mesh`, else the active one) plus the cross-mesh rows read, and is a DRY RUN that changes nothing unless apply=true. |
-| `attach_file` | entity_type, entity_id, path, mesh? | write | Attach a local file to an entity (company, contact, lead, project, task, portfolio, calendar_event or mesh). |
-| `download_attachment` | attachment_id, out_path, overwrite?, mesh? | write | Download an entity attachment and save it locally. |
+| `attach_file` | entity_type, entity_id, path, mesh? | destructive | Upload a local file into the mesh, attached to an entity (company, contact, lead, project, task, portfolio, calendar_event or mesh), where every member who can see that entity can read it. |
+| `download_attachment` | attachment_id, out_path, overwrite?, mesh? | destructive | Download an entity attachment and WRITE it to a local file. |
 | `export_mesh` | mesh_id | write | Start a full data export of a mesh (by id or name). |
 | `export_status` | mesh_id | read | Recent exports for a mesh (by id or name) with their status: pending → running → ready (or failed). |
 <!-- tools:end -->

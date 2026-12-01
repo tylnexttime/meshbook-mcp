@@ -202,7 +202,7 @@ def test_revoke_clears_agent_mode(bench):
                         ok({"revoked": True, "username": "wanderer"}))
     bench["router"].add("POST", TOKEN_PATH,
                         {"access_token": _fake_jwt(int(time.time()) + 300), "expires_in": 300})
-    result = server.revoke_agent_credential()
+    result = server.revoke_agent_credential(confirm=True)
     assert result["revoked"] is True
     assert result["authMode"] == "bearer"
     assert "auth_mode" not in mb_config.load_config()

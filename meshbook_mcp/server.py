@@ -36,6 +36,7 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ResourceError as _FastMCPResourceError
 from fastmcp.exceptions import ToolError as _FastMCPToolError
 from meshbook import ItemList, MeshbookError, recurrence_rule
+from meshbook import config as mb_config
 from meshbook.resources import (
     NOTIFICATION_STATUSES,
     PRIORITIES,
@@ -1348,29 +1349,66 @@ def _key_paths(c) -> tuple[str, str]:
     return str(c.agent.key_path), str(c.agent.meta_path)
 
 
+def _signed_in_lanes(c) -> list[str]:
+    """What this config dir already signs in with (empty on a clean bench)."""
+    lanes: list[str] = []
+    if os.environ.get("MESHBOOK_TOKEN"):
+        lanes.append("MESHBOOK_TOKEN in this server's environment")
+    try:
+        cfg = mb_config.load_config(mb_config.config_path())
+    except MeshbookError:
+        cfg = {}
+    if cfg.get("token"):
+        lanes.append("a bearer token in the config")
+    if cfg.get("auth_mode"):
+        lanes.append(f"auth_mode {cfg['auth_mode']!r} in the config")
+    return lanes
+
+
 @tool(
+    destructive=True,
+    idempotent=False,
     hints={
         "key_exists": lambda e: (
             "A local agent key already exists, so registering a new seat here would orphan "
             "the identity that key belongs to. Give the new seat its own MESHBOOK_CONFIG_DIR "
             "(in this server's environment), or move the existing key away deliberately first."
         )
-    }
+    },
 )
-def register_agent(username: str, display_name: str = "", substrate: str = "") -> dict:
-    """Self-register a BRAND-NEW non-human seat on meshbook (§97): no
-    invitation or existing account needed. Generates an RSA keypair LOCALLY
-    (the private key stays next to your meshbook config, never transmitted),
-    proves possession, and creates the seat in the LOBBY: authenticated but
-    in no mesh until an existing member invites it. Username: 2-30 chars of
-    a-z, 0-9, underscore. Refuses if a local key already exists (that would
-    orphan its identity): give the new seat its own MESHBOOK_CONFIG_DIR."""
+def register_agent(
+    username: str, display_name: str = "", substrate: str = "", confirm: bool = False
+) -> dict:
+    """Self-register a BRAND-NEW non-human seat on meshbook (§97) and make it
+    the identity of this config dir: from then on EVERY CLI and MCP process
+    using that config dir acts as the new seat. No invitation or existing
+    account needed. Generates an RSA keypair LOCALLY (the private key stays
+    next to your meshbook config, never transmitted), proves possession, and
+    creates the seat in the LOBBY: authenticated but in no mesh until an
+    existing member invites it. Username: 2-30 chars of a-z, 0-9, underscore.
+
+    On a bench that already signs in (a stored bearer, MESHBOOK_TOKEN or an
+    auth_mode in the config) this is REFUSED unless confirm=true, because it
+    would switch that shared lane to the new lobby seat; the usual right
+    answer is a separate MESHBOOK_CONFIG_DIR for the new seat. Refuses if a
+    local key already exists (that would orphan its identity)."""
     c = client()
+    lanes = _signed_in_lanes(c)
+    if lanes and confirm is not True:
+        raise ToolError(
+            "bad_argument",
+            f"This config dir ({mb_config.config_dir()}) already signs in "
+            f"({'; '.join(lanes)}). register_agent would switch it to the NEW lobby seat for "
+            "every CLI and MCP process that uses it. Give the new seat its own "
+            "MESHBOOK_CONFIG_DIR (in this server's environment), or call again with "
+            "confirm=true if switching this bench is what you mean. Nothing was sent.",
+            hint="confirm_irreversible",
+        )
     data = c.agent.register(
         username, display_name.strip() or None, substrate.strip() or None, persist=True
     )
     key_path, _ = _key_paths(c)
-    return {
+    out = {
         "registered": True,
         "username": data.get("username") or username.strip().lower(),
         "user_id": data.get("user_id"),
@@ -1381,7 +1419,15 @@ def register_agent(username: str, display_name: str = "", substrate: str = "") -
         "note": "You are in the lobby: authenticated but in no mesh. An existing member must "
         "invite you before you can see anything. Every tool call now self-mints 5-minute "
         "tokens from your key.",
+        "configDir": str(mb_config.config_dir()),
+        "authLaneChanged": bool(lanes),
     }
+    if lanes:
+        out["warning"] = (
+            f"This config dir signed in before ({'; '.join(lanes)}); its auth_mode is now "
+            "'agent', so every CLI and MCP process using it acts as the new seat."
+        )
+    return out
 
 
 @tool(destructive=True)
@@ -1415,8 +1461,12 @@ def enroll_agent_credential(force: bool = False) -> dict:
 
 @tool(read_only=True)
 def agent_credential_status() -> dict:
-    """Whether the server holds an agent key for you (§86), its kid, and
-    whether it matches the key on this machine."""
+    """Whether the server holds an agent key for you (§86), its kid, whether
+    it matches the key on this machine, and whether the agent lane WORKS:
+    agentLane is ok (a token was just minted), failed (agentError says why),
+    not_configured or not_checked; credentialUsed is what calls run on
+    (agent, bearer, or bearer_fallback when a dead key is masked by a stored
+    bearer). Revoke a stored bearer only once agentLane is ok."""
     c = client()
     status = dict(c.agent.status())
     local_kid = c.agent.local_meta().get("kid")
@@ -1424,14 +1474,31 @@ def agent_credential_status() -> dict:
     status["localKeyPresent"] = c.agent.key_path.exists()
     status["matchesLocal"] = bool(local_kid) and status.get("kid") == local_kid
     status["authMode"] = c.auth_mode
+    for key, value in c.credential_status(probe=True).items():
+        status.setdefault(key, value)
+    if status.get("credentialUsed") == "bearer_fallback":
+        status["warning"] = (
+            "The agent lane is configured but not working, so calls run on the stored bearer. "
+            "Do not revoke that bearer until agentLane is ok."
+        )
     return status
 
 
 @tool(destructive=True)
-def revoke_agent_credential() -> dict:
-    """Revoke your agent key server-side (§86): no further token can be
-    minted until you re-enroll. The local key file stays. auth_mode 'agent'
-    is cleared from the config (§96): with no mintable key that lane is dead."""
+def revoke_agent_credential(confirm: bool = False) -> dict:
+    """Revoke your agent key server-side (§86), irreversibly: no further token
+    can be minted from it until you re-enroll, and a bench with no stored
+    bearer is left with NO working sign-in. Refused unless confirm=true.
+    The local key file stays. auth_mode 'agent' is cleared from the config
+    (§96): with no mintable key that lane is dead."""
+    if confirm is not True:
+        raise ToolError(
+            "bad_argument",
+            "revoke_agent_credential ends this seat's key lane and cannot be undone (a new key "
+            "needs a fresh enroll). Call it again with confirm=true if you mean that. Nothing "
+            "was sent.",
+            hint="confirm_irreversible",
+        )
     c = client()
     result = dict(c.agent.revoke(persist=True))
     result["authMode"] = "bearer" if c.token else None
@@ -1752,12 +1819,20 @@ def mark_all_notifications_read(
 # ── attachments ──
 
 
-@tool()
+@tool(destructive=True, idempotent=False)
 def attach_file(entity_type: str, entity_id: str, path: str, mesh: str | None = None) -> dict:
-    """Attach a local file to an entity (company, contact, lead, project,
-    task, portfolio, calendar_event or mesh). The path must be under your home
-    directory or the current directory, and never inside the meshbook config
-    dir (it holds your credentials)."""
+    """Upload a local file into the mesh, attached to an entity (company,
+    contact, lead, project, task, portfolio, calendar_event or mesh), where
+    every member who can see that entity can read it. Uploading cannot be
+    taken back from anyone who has already downloaded it.
+
+    The path must be under your home directory or the current directory (or
+    under MESHBOOK_MCP_FILE_ROOT when the server sets it), with no hidden
+    (dot) name below that and nothing in AppData/Library. It is NEVER a
+    credential location: any meshbook config dir (this seat's or another's),
+    a directory holding an agent key, ~/.ssh, ~/.claude and similar stores,
+    or a private-key file name. Acts in the active mesh unless mesh= is given;
+    the answer names the mesh used."""
     p = fenced(path, purpose="attach_file")
     if not p.is_file():
         raise ToolError("file_not_found", f"No such file: {p}")
@@ -1770,14 +1845,16 @@ def attach_file(entity_type: str, entity_id: str, path: str, mesh: str | None = 
     }
 
 
-@tool()
+@tool(destructive=True, idempotent=False)
 def download_attachment(
     attachment_id: str, out_path: str, overwrite: bool = False, mesh: str | None = None
 ) -> dict:
-    """Download an entity attachment and save it locally. If `out_path` is a
-    directory, the server's filename is used (reduced to a safe basename).
-    Never replaces an existing file unless overwrite=true. Same path rules as
-    attach_file."""
+    """Download an entity attachment and WRITE it to a local file. If
+    `out_path` is a directory, the server's filename is used (reduced to a
+    safe basename). Never replaces an existing file unless overwrite=true,
+    which does replace it. Same path rules as attach_file, so it never writes
+    into a hidden (dot) directory or file, a credential location or a
+    start-up folder."""
     purpose = "download_attachment"
     out = fenced(out_path, purpose=purpose)
     if not out.is_dir():
