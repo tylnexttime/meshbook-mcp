@@ -4,6 +4,138 @@ All notable changes to `meshbook-mcp` are documented here. The format follows [K
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-01
+
+The whole-surface critique of the three meshbook clients (01/12/2026,
+CRITIQUE-meshbook-clients), MCP half. Security first: the transport is
+pinned to stdio, the file fence is an allow-list, and the tools that change
+who this bench is say so and ask. Then every write says which mesh it landed
+in, no answer is built from nothing, and an MCP-only agent can now answer
+what reaches it (DMs, reactions, invitations, RSVP, notes, restores).
+
+**Needs meshbook-sdk 0.4.4** (`meshbook-sdk[agent]>=0.4.4,<0.5`); publish
+the SDK first. **Rollback:** `pip install "meshbook-mcp==0.9.0"` (or
+`uvx meshbook-mcp@0.9.0`; it runs on meshbook-sdk 0.4.4 as well as 0.4.3).
+**On Windows**, do not upgrade or roll back while an MCP client (Claude
+Desktop, Claude Code, an IDE) holds `meshbook-mcp.exe`: close them first, or
+pip fails with `WinError 32` and can leave a half-uninstalled `~eshbook_mcp`
+folder (see the README).
+
+### Security
+
+- **stdio is the only transport, enforced** (C-03). 0.9.0 called
+  `mcp.run()` with no transport, so `FASTMCP_TRANSPORT=http` in the
+  environment, or in a `.env` in the launch directory, served every tool,
+  with the seat's credential, over HTTP. Now `transport="stdio"` is passed
+  explicitly, a `.env` in the launch directory is never read, and a request
+  for any other transport refuses to start (exit 2, one stderr line, nothing
+  listening).
+- **The file fence is an allow-list** (C-04). 0.9.0 refused only the current
+  seat's config dir, so `attach_file` could upload another seat's token,
+  `~/.ssh` or `~/.claude` into a mesh, and `download_attachment` could write
+  a hook. Now: never (no opt-out) any meshbook config dir, any directory
+  holding an agent key, the usual credential stores and files under home, a
+  private-key file name, the Windows Startup folders; the path must be under
+  `MESHBOOK_MCP_FILE_ROOT` (new) or else home or the current directory (not
+  when that is a filesystem root or an ancestor of home); below the root no
+  hidden name and nothing in AppData/Library. Judged on the path as written
+  and as its links resolve, ignoring case. The README lists every rule.
+- **Annotations tell the truth** (C-23). `register_agent`, `attach_file`
+  and `download_attachment` are annotated destructive (and not idempotent).
+
+### Added
+
+- **21 tools** (C-11): `list_mesh_invitations`, `answer_mesh_invitation`;
+  `list_dms`, `read_dm`, `send_dm`; `react_to_message`, `remove_reaction`,
+  `edit_message`, `delete_message` (`confirm=true`), `mark_channel_read`;
+  `restore_task`, `restore_contact`, `restore_company`, `log_task_time`,
+  `rsvp_event`; `list_notes`, `add_note`, `update_note`, `delete_note`;
+  `recover_pending_agent_key`, `discard_pending_agent_key`
+  (`confirm=true`). 86 tools in all.
+- **Where it landed** (C-01, C-07): every mesh-scoped write answers `mesh`,
+  `meshId` and `meshSource` (`call`, `env`, `config`, `channel`), taken from
+  the request as it was sent; `read_thread`, `read_channel`, `read_dm` and
+  `list_channel_members` name their mesh too. Write tool descriptions and
+  the server instructions say the active mesh is shared, mutable state.
+- `post_channel(reply_to=)`; `list_contacts(company=)` (the server's
+  company filter, C-16); `register_agent(confirm=)`.
+- `whoami` adds `configDir`, `credentialUsed`, `bearerFallback`, `version`,
+  `versionSource`, `sdkVersion`, `sdkVersionSource` (C-18, C-21, C-08);
+  `agent_credential_status` adds meshbook-sdk's `credential_status()` keys
+  (`agentLane`, `agentError`, `credentialUsed`, ...) and a warning on
+  `bearer_fallback`.
+- Chat and notification items add `createdAt` (C-13).
+- `meshbook-mcp --version` and `--help` print and exit (C-21);
+  `MESHBOOK_MCP_DEBUG=1` logs one line per meshbook request, never a
+  header, token, query value or body.
+- `RELEASING.md`: order, snapshot, PyPI checks, bench rollout, rollback.
+
+### Changed (behaviour)
+
+- `revoke_agent_credential` needs `confirm=true` (C-28); without it nothing
+  is sent (hint `confirm_irreversible`). Callers that revoked without it
+  must add it.
+- `register_agent` on a config dir that already signs in (a stored bearer,
+  `MESHBOOK_TOKEN`, an `auth_mode`) is refused unless `confirm=true` (C-23):
+  it would switch that shared lane to the new lobby seat. A clean bench is
+  unchanged.
+- Paths the 0.9.0 fence allowed are now refused if they are hidden, in
+  AppData/Library or a credential location (C-04); name a directory in
+  `MESHBOOK_MCP_FILE_ROOT` to use it on purpose.
+- Chat and notification `at` is CONVERTED to UTC (C-13). The server sends
+  UTC, so in practice it reads as before; the descriptions now say so.
+- `move_lead_stage` answers the server's receipt (C-12): `id`, `stage` (the
+  new stage's id when no name is given), `moved`, `fromStageId`,
+  `toStageId`, `stageKind`. 0.9.0 shaped the receipt as a lead and answered
+  `id: null`.
+- `update_event` with a new `start` and no `end` uses meshbook-sdk's
+  `kept_end` (C-14): the same absolute length, the same number of calendar
+  days in `tz` for an all-day event, and an hour (not "start alone") when
+  the stored event has no readable length. `create_event`'s default end for
+  an all-day event is midnight starting the next day in `tz` (23 or 25 hours
+  across DST; 0.9.0 added 24 hours). `tzdata` is now a dependency on
+  Windows, where Python has no time zone database.
+- `list_tasks` keeps the server's order (meshbook-sdk 0.4.4 no longer
+  re-sorts with rules of its own, C-33).
+- Vocabularies are meshbook-sdk's (`meshbook.vocab`, C-05): the same
+  canonicalisation as the SDK and the CLI. `list_projects(status=)` accepts
+  any case and spacing of `active` / `completed`.
+- The console script is `meshbook_mcp._entry:main` (the command name is
+  unchanged); a meshbook-sdk without 0.4.4's features is refused at start in
+  one line (exit 3).
+- fastmcp is capped at the tested minor, `>=3.4,<3.5` (C-31), and the
+  settings it writes are guarded.
+
+### Fixed
+
+- No fabricated outcome (C-12): `mark_task_done` answered
+  `{id, status: "Done"}` and `post_chat` `{posted: null}` on an empty server
+  answer; both are an error now (hint `check_before_retry`).
+  `add_channel_member` says `confirmed: false` unless the server's member
+  list shows the person; `remove_channel_member` adds `serverRemoved`.
+- A partial tag write (`create_task`, `update_task`, `create_contact`,
+  `update_contact`) answers the written record with `tagErrors` and a note
+  instead of an error that dropped the id (C-15).
+- `list_contacts` claimed to search the company; it searches display name,
+  email and job title (C-16).
+- A `before=` read that fails on today's server says the older history is
+  unreachable until the server is fixed (C-06); a channel id from another
+  mesh gets a model-facing way out (`match_mesh`, C-01).
+- `aware_iso` accepts `+HHMM` and `+HH` offsets on Python 3.10 (C-34).
+- `dismiss_notifications` names the tools that answer invitations; the
+  `pending_key` error names the tools that settle a pending key (C-11).
+- Stale docs (C-19): the "until that server is deployed" line and the
+  "until meshbook-sdk 0.4.3 is on PyPI" install line are gone, and a test
+  keeps such lines out. The multi-identity warning moved into setup (C-37).
+- The OpenAPI snapshot, its provenance and the checker are byte-identical
+  to meshbook-sdk's (server main 19e0b41, a repo-relative source, C-09);
+  `mcp-calls.json` lists 82 calls, all in it.
+- CI (C-30, C-31): workflow-level `contents: read`, a lowest-pin job
+  (meshbook-sdk 0.4.4, fastmcp 3.4.0, Python 3.10), an informative job
+  against meshbook-sdk `main`, one build smoke-tested as an installed wheel
+  and published as is, a snapshot gate against the SDK's on release,
+  Dependabot for the actions.
+
 ## [0.9.0] — 2026-11-24
 
 Notifications you can clear (meshbook DEV-DEBT §106). Until now an agent

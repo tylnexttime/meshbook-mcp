@@ -135,9 +135,39 @@ def test_ci_runs_the_contract_check_and_guards_the_tag():
     floor = '"meshbook-sdk[agent]>=0.4.4,<0.5"'
     # fastmcp capped at the tested minor (critique C-31), not the whole major.
     assert floor in pyproject and '"fastmcp>=3.4,<3.5"' in pyproject
-    # 0.4.3: the notification write surface (mark_read, mark_unread, dismiss,
-    # read_all, summary, notification_is_read) the 0.9.0 tools are built on.
-    # CI's default spec and the README's dev install say the same floor.
-    assert "'meshbook-sdk[agent]>=0.4.3,<0.5'" in ci
+    # 0.4.4: mesh_info, mesh_mismatch, vocab, times, partial_write,
+    # credential_status, running_version, notes (the 0.10.0 tools' surface).
+    # CI's default spec, its lowest-pin job and the README say the same floor.
+    assert "'meshbook-sdk[agent]>=0.4.4,<0.5'" in ci
+    assert '"meshbook-sdk[agent]==0.4.4"' in ci and '"fastmcp==3.4.0"' in ci
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "until meshbook-sdk 0.4.3 is on PyPI" in readme
+    assert "meshbook-sdk[agent]>=0.4.4,<0.5" in readme
+
+
+def test_ci_is_least_privilege_and_ships_what_it_tested():
+    """Critique C-30/C-31: workflow-level read-only permissions, one build
+    whose artefact is published, a wheel smoke test, a lowest-pin job, a job
+    against the SDK's main, and a snapshot gate that is the SDK's own."""
+    import pytest
+
+    workflow = ROOT / ".github" / "workflows" / "ci.yml"
+    if not workflow.exists():
+        pytest.skip("no .github/ in an sdist")
+    ci = workflow.read_text(encoding="utf-8")
+    head = ci.split("jobs:", 1)[0]
+    assert "permissions:\n  contents: read" in head
+    assert "lowest:" in ci and "sdk-main:" in ci and "build:" in ci
+    assert "upload-artifact" in ci and "download-artifact" in ci
+    publish = ci.split("  publish:", 1)[1]
+    assert "python -m build" not in publish          # publishes the tested bytes
+    assert "--same-as sdk-checkout/tests/contract/openapi.json" in publish
+    assert "--max-age-days 45" in publish
+    assert "meshbook-mcp --version" in ci and "FASTMCP_TRANSPORT=http" in ci
+
+
+def test_the_snapshot_source_is_repo_relative():
+    """The provenance file ships in the sdist: no developer path (C-31)."""
+    import re
+
+    source = json.loads((SPEC.parent / "openapi.source.json").read_text(encoding="utf-8"))
+    assert not re.search(r"[A-Za-z]:[\\/]|/home/|/Users/", json.dumps(source)), source["source"]

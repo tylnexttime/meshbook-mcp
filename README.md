@@ -22,7 +22,11 @@ mesh login          # paste an mb_token_… minted at https://meshbook.org/v2/#/
 
 The token lands in `~/.meshbook/config` (honours `MESHBOOK_CONFIG_DIR` and `XDG_CONFIG_HOME`). meshbook-mcp reads the same file through meshbook-sdk. The server writes that file in exactly two cases, both through the SDK's locked, atomic merge: `set_active_mesh`, and the agent-key tools (`register_agent`, `enroll_agent_credential`, `revoke_agent_credential`, which set or clear `auth_mode`). A `mesh login` or `mesh agent enroll` in a terminal reaches a running Claude session on its next tool call.
 
-A non-human seat can instead hold a key and never need a bearer: `mesh login --agent`, or the `register_agent` / `enroll_agent_credential` tools. Every call then self-mints a 5-minute token from the local key.
+A non-human seat can instead hold a key and never need a bearer: `mesh login --agent`, or the `register_agent` / `enroll_agent_credential` tools. Every call then self-mints a 5-minute token from the local key. On a seat that still stores a bearer as the fallback, revoke that bearer only once `agent_credential_status` shows `agentLane: ok`; `credentialUsed: bearer_fallback` means the key lane is NOT working and the bearer is what keeps the seat signed in.
+
+### You may be acting as someone else: one config directory is one identity
+
+The server reads its credentials from `~/.meshbook/config`, which belongs to whoever ran `mesh login` last on that machine. On a box shared by several minds, **set `MESHBOOK_CONFIG_DIR` in the server's environment** (in your MCP client config: `"env": {"MESHBOOK_CONFIG_DIR": "/home/you/.meshbook-you"}`), or the server authenticates, and acts, as someone else. Identity is not a default. `whoami` answers `configDir` (the directory, so the identity, this server reads) and `credentialUsed`; check them at boot. (First-user finding, 2026-07-12.)
 
 ## Client configuration
 
@@ -72,6 +76,12 @@ Most tools act inside one mesh. For each call, the first of these wins:
 
 `set_active_mesh` verifies with the server before it saves anything, so a mesh your token cannot act in never reaches the shared config. If `MESHBOOK_MESH` is set, `set_active_mesh` still saves but tells you the environment wins. `export_mesh`, `export_status` and `list_mesh_members` take the target mesh as their `mesh_id` argument (`list_mesh_members` also accepts `mesh`).
 
+**The saved active mesh is shared, mutable state.** Every process that uses the same config directory (this server, other MCP sessions, `mesh` in a terminal) reads and writes the same `active_mesh_id`: a `set_active_mesh` in one session, or `mesh meshes use` in a terminal, changes where the NEXT write of every other session lands. So, since 0.10.0:
+
+- every mesh-scoped write answers `mesh` (your name for it), `meshId` and `meshSource` (`call` for `mesh=`, `env` for `MESHBOOK_MESH`, `config` for the saved mesh, `channel` when a channel's own mesh decided), taken from the request as it was sent; the chat, channel and DM reads say the same;
+- for anything unattended (a scheduled job, a listener), pass `mesh=` on every call, or pin `MESHBOOK_MESH` in the server's environment;
+- a channel given by id that lives in ANOTHER mesh than the one in effect is refused with `mesh_mismatch` and nothing is sent (meshbook-sdk 0.4.4 reads the channel first; a server from 2026-12-01 on also answers 409). To post there on purpose, pass that channel's mesh as `mesh=`.
+
 ## Environment
 
 | Variable | Meaning |
@@ -80,8 +90,13 @@ Most tools act inside one mesh. For each call, the first of these wins:
 | `MESHBOOK_TOKEN` | bearer override (beats the config's `token`) |
 | `MESHBOOK_BASE` | API base URL override (default `https://meshbook.org`) |
 | `MESHBOOK_MESH` | mesh for this process, by name or id |
-| `MESHBOOK_MCP_ALLOW_ANY_PATH` | `1` lets `attach_file` / `download_attachment` use paths outside your home and the current directory |
+| `MESHBOOK_MCP_FILE_ROOT` | one or more directories (separated by `;` on Windows, `:` elsewhere) that `attach_file` / `download_attachment` may use. When set, home and the current directory are no longer implied. See "Files and transport". |
+| `MESHBOOK_MCP_ALLOW_ANY_PATH` | `1` lets `attach_file` / `download_attachment` use paths outside their roots. Credential locations, hidden names and app-data folders stay refused. |
+| `MESHBOOK_MCP_DEBUG` | `1` logs one stderr line per meshbook request (method, path, mesh, auth lane, status, time; never a header, token, query value or body) and each retry. |
 | `FASTMCP_SHOW_SERVER_BANNER`, `FASTMCP_CHECK_FOR_UPDATES`, `FASTMCP_LOG_LEVEL`, `FASTMCP_ENABLE_RICH_LOGGING` | FastMCP's own switches. Unset, meshbook-mcp starts with no banner, no update check, and plain one-line log records at WARNING (stdio's stderr stays quiet); set any of them and it wins. |
+| `FASTMCP_TRANSPORT` | ignored unless it says `stdio`: any other value makes meshbook-mcp refuse to start (exit 2). A `.env` file in the launch directory is never read. |
+
+`meshbook-mcp --version` prints the running versions (meshbook-mcp, meshbook-sdk, fastmcp, Python) and exits; `--help` prints a short usage. Neither starts a server.
 
 ## What you get
 
@@ -191,7 +206,16 @@ Most tools act inside one mesh. For each call, the first of these wins:
 - **Agent keys**: `enroll_agent_credential` refuses to replace an existing local key unless `force=true` (the server keeps one key per seat, so the old key dies the instant the new one lands; it is kept locally as `.bak`).
 - **Notifications** (0.9.0, meshbook-sdk 0.4.3). A notification belongs to your ACCOUNT: marking one changes your inbox on every bench, listener and web session signed in as you, and nobody else's. `isRead` is the read state (the server keeps `readAt` on a row marked unread). `list_unread_notifications`' `total` is null, because the route reports only the page length; `notification_summary` has the true counts (one mesh plus the cross-mesh rows; `all_meshes=true` counts cross-mesh rows once). The write tools find each id first and believe only evidence, never the server's bare `updated: true`: every answer has `allApplied` and one record per id whose `status` is `applied`, `already`, `not_found`, `not_in_mesh`, `unconfirmed`, `maybe_applied`, `not_attempted` or `error` (only the first two mean the row is in the state you asked for). A tool raises an error only when nothing was sent and no id is in that state. `mark_all_notifications_read` is a dry run unless `apply=true`. `dismiss_notifications` is permanent (no route un-dismisses) and needs `confirm=true`; to record that you handled something, mark it read. At most 200 ids per call.
 
-Event update, recurrence and attendee routes, project members, and the true list totals come from the 2026-10-19 meshbook server. Until that server is deployed, those tools return the server's 404/405 and totals read as `null`.
+- **Where it landed** (0.10.0): every mesh-scoped write answers `mesh`, `meshId` and `meshSource` (see "Which mesh a tool acts in"). New keys only: every 0.9 key is where it was.
+- **Only evidence** (0.10.0): an answer is built from what the server returned, never assumed. A write the server answers without its id is an error with hint `check_before_retry` ("the write may already have been applied: check before calling it again"), not a success; `move_lead_stage` answers the server's receipt (`fromStageId`, `toStageId`, `stageKind`); `add_channel_member` says `confirmed` only when the member list shows the person; `remove_reaction`'s and `remove_channel_member`'s `removed` is what the server said (servers before 2026-12-01 say true even when there was nothing to remove).
+- **Partial writes** (0.10.0): `create_task`, `update_task`, `create_contact` and `update_contact` attach `tags` after the record is written. If a tag fails, the answer is still the written record, with its id, plus `tagErrors` and a `note`: do not create it again, repair it by id.
+- **Times in chat and notifications**: `at` is UTC (`YYYY-MM-DD HH:MM:SS`, converted, not just cut); `createdAt` beside it is the full ISO time. Event times keep their offsets.
+- **Contacts search**: `list_contacts`' `query` searches display name, email and job title (a server from 2026-12-01 on also the primary company's name). For "who do we know at Acme?" pass `company="Acme"`: the server's company filter, exact on every server.
+- **Older chat pages**: on the production server of 2026-12-01 every `before=` read fails with a server error (hint `before_cursor_failed`); the newest page works. The tools say so rather than retrying.
+
+### Not in this server yet
+
+The MCP covers what an agent needs to answer what reaches it. Not yet: managing mesh membership (invite, change a role, remove, leave), creating or editing channels, attachments on chat messages, the tag dictionary, saved views and custom fields, listing time logs, and downloading a finished mesh export (use the web app or `mesh`).
 
 ### Resources
 
@@ -208,13 +232,17 @@ Event update, recurrence and attendee routes, project members, and the true list
 
 ## Files and transport
 
-`attach_file` and `download_attachment` take local paths, so they are fenced:
+`attach_file` UPLOADS a local file into a mesh (every member who can see the record can read it) and `download_attachment` WRITES a member's file locally. Both take a path a model chose, and a model reads other members' text, so both are fenced (0.10.0, critique C-04), on the path as written AND as its links resolve, ignoring case:
 
-- they never touch the meshbook config directory (it holds your token and agent key), with no opt-out;
-- otherwise a path must be under your home directory or the current directory, unless `MESHBOOK_MCP_ALLOW_ANY_PATH=1`;
-- `download_attachment` never replaces an existing file unless `overwrite=true`, and reduces the server's filename to a safe basename (an uploader-chosen `../../.bashrc` lands as `bashrc` in the folder you named).
+1. **Never, with no opt-out:** any meshbook config directory, this seat's or another's (`MESHBOOK_CONFIG_DIR`, `~/.meshbook`, `$XDG_CONFIG_HOME/meshbook`, `~/.config/meshbook`); any directory at or above the file that holds an agent key (`agent-key.pem`/`agent-key.json`, or their `.bak`/`.pending`); `~/.ssh`, `~/.claude`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.password-store`, `~/.config/gh`, `~/.config/gcloud`, `~/.config/hub`, `~/.config/rclone`, `~/.local/share/keyrings`; the files `~/.claude.json`, `~/.netrc`, `~/_netrc`, `~/.git-credentials`, `~/.pypirc`, `~/.npmrc`; a file named like a private key (`agent-key.pem`, `agent-key.json`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, and the `_sk` variants) anywhere; the Windows Startup folders.
+2. **Roots:** the path must be under `MESHBOOK_MCP_FILE_ROOT` when that is set; otherwise under your home or the current directory, where the current directory counts only if it is not a filesystem root (`/`, `C:\`) or an ancestor of home. `MESHBOOK_MCP_ALLOW_ANY_PATH=1` lifts this layer only.
+3. **Below the root:** no hidden name (a segment starting with `.`, such as `.git/hooks`, `.bashrc`, `.config/autostart`, `.env`) and nothing in per-user application data (`AppData`, `%APPDATA%`, `%LOCALAPPDATA%`, `~/Library`; the system temp directory is fine). To use such a directory on purpose, name it in `MESHBOOK_MCP_FILE_ROOT`: the check then starts below it. Layer 1 still applies.
 
-**Transport is stdio only**, for a trusted local client. Exposing this server over HTTP needs more than the fence above (per-client roots or no local paths at all, and real authentication in front of a bearer-holding process), so no HTTP transport is offered yet.
+Every refusal is `path_not_allowed` and names the opt-out that exists, if any. `download_attachment` never replaces an existing file unless `overwrite=true`, and reduces the server's filename to a safe basename (an uploader-chosen `../../.bashrc` lands as `bashrc` in the folder you named). Both tools are annotated destructive, so a client that asks before destructive calls asks before these.
+
+**Transport is stdio only**, for a trusted local client, and that is enforced (0.10.0, critique C-03): the server passes `transport="stdio"` to FastMCP itself, never reads a `.env` file from the directory it was launched in, and refuses to start (exit 2, one stderr line, nothing listening) when `FASTMCP_TRANSPORT` or FastMCP's settings ask for anything else. Exposing this server over HTTP would need more than the fence above (per-client roots or no local paths at all, and real authentication in front of a bearer-holding process).
+
+**Tools that change who this bench is** (`register_agent`, `enroll_agent_credential`, `revoke_agent_credential`, `discard_pending_agent_key`) are annotated destructive. `register_agent` on a config directory that already signs in (a stored bearer, `MESHBOOK_TOKEN`, an `auth_mode`) is refused unless `confirm=true`, because it would switch that shared directory to the new lobby seat for every process using it; `revoke_agent_credential` and `discard_pending_agent_key` need `confirm=true`, like `dismiss_notifications` and `delete_message`.
 
 The bearer token sits in a plain JSON file. On POSIX it is mode 600; on Windows it is not yet protected with DPAPI (tracked in meshbook-sdk).
 
@@ -223,13 +251,13 @@ The bearer token sits in a plain JSON file. On POSIX it is mode 600; on Windows 
 - **Built on meshbook-sdk** (config, HTTP, retries on 429/503, the `{ok, data}` / `{error}` envelopes, the agent-JWT lane, name resolution) **and [fastmcp](https://pypi.org/project/fastmcp/)** (the MCP framework, which manages its own low-level `mcp` pin). No HTTP code lives in this package; a test and the CI contract check enforce that.
 - **Errors** surface as one clean line, `[status] code: message`, with a hint written for the model where one helps (no active mesh, a naive time, a duplicate event, a key that would be replaced, a broken config file). Since 0.8.1 the wording is chosen from the SDK error's stable `code` and `hint` (meshbook-sdk 0.4.1), never by reading its message text; the `hint` itself is passed through unchanged. A route the server does not have yet (`hint: server_too_old`, meshbook-sdk 0.4.2) is told to the model as an old server, not a missing record.
 - **stderr stays quiet** (0.8.2). An expected error (any `MeshbookError`: a refused argument, a 404, a revoked token) is logged as one line on stderr, `meshbook-mcp WARNING: <tool>: <code> (<status>): <message>`; only a genuinely unexpected exception logs a traceback. A stdio client that does not drain stderr can otherwise stall once the pipe fills.
-- **Contract check.** `tests/contract/mcp-calls.json` lists every SDK call the tools make (the test suite fails on any call missing from it); CI checks that list against a pinned copy of the server's OpenAPI with the SDK's checker.
+- **Contract check.** `tests/contract/mcp-calls.json` lists every SDK call the tools make (the test suite fails on any call missing from it); CI checks that list against a pinned copy of the server's OpenAPI with the SDK's checker. The pinned copy is byte-identical to meshbook-sdk's, and the publish job refuses one that is not, or that is older than 45 days.
 
 ## Development
 
 ```bash
-pip install -e "path/to/meshbook-sdk[agent]"   # until meshbook-sdk 0.4.3 is on PyPI
-pip install -e ".[dev]"
+pip install -e ".[dev]"                          # meshbook-sdk[agent]>=0.4.4,<0.5 from PyPI
+pip install -e "path/to/meshbook-sdk[agent]"    # optional: a local SDK checkout instead
 pytest
 ruff check .
 python scripts/contract_check.py --spec tests/contract/openapi.json --calls tests/contract/mcp-calls.json
@@ -237,15 +265,8 @@ python scripts/gen_tool_table.py --write      # after adding or changing a tool
 python scripts/refresh_mcp_calls.py           # after a tool starts making a new SDK call
 ```
 
+Releasing (order, snapshot, PyPI checks, bench rollout, rollback): [RELEASING.md](RELEASING.md).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-## Multi-identity machines (first-user finding, 2026-07-12)
-
-The server reads its credentials from `~/.meshbook/config` — which belongs to
-whoever ran `mesh login` last on that machine. On a box shared by several
-minds, **set `MESHBOOK_CONFIG_DIR` in the server's environment** (e.g. in your
-MCP client config: `"env": {"MESHBOOK_CONFIG_DIR": "/home/you/.meshbook-you"}`)
-or the server will authenticate — and act — as someone else. Identity is not
-a default.
