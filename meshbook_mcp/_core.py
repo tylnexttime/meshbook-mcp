@@ -27,7 +27,8 @@ import tempfile
 import threading
 import uuid as _uuid
 from collections.abc import Callable, Iterable, Sequence
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any, TypeVar
 
 from meshbook import Client, ItemList, MeshbookError
@@ -40,7 +41,8 @@ VERSION = __version__
 USER_AGENT = f"meshbook-mcp/{VERSION}"
 #: Forensic label on agent keys this server enrolls (the CLI uses mesh-agent-).
 KID_PREFIX = "mcp-agent-"
-#: Set to 1/true/yes to let the file tools touch paths outside home and cwd.
+#: Set to 1/true/yes to let the file tools use paths outside their roots (home and
+#: cwd, or MESHBOOK_MCP_FILE_ROOT). Credential locations stay refused.
 ALLOW_ANY_PATH_ENV = "MESHBOOK_MCP_ALLOW_ANY_PATH"
 
 # Everything that changes which client we should be holding.
@@ -542,22 +544,265 @@ def user_ref(c: Client, ref: str | None) -> str | None:
 # ─── the file fence ────────────────────────────────────────────────────
 
 
+#
+# attach_file UPLOADS a local file into a mesh, where every member can read
+# it, and download_attachment WRITES a member-supplied file locally. Both
+# take a path chosen by a model that also reads other members' text, so a
+# path can be steered (critique C-04). 0.9.0 refused only the CURRENT seat's
+# config dir: on a multi-seat host another seat's token, ~/.ssh or ~/.claude
+# could be uploaded, and a download could plant a shell or Claude hook.
+#
+# Since 0.10.0 the fence is an allow-list, in three layers:
+#
+# 1. NEVER, with no opt-out (both tools, both the path as written and the
+#    path its links resolve to): every directory a meshbook config can live
+#    in (meshbook.config.candidate_dirs(): MESHBOOK_CONFIG_DIR, ~/.meshbook,
+#    $XDG_CONFIG_HOME/meshbook, ~/.config/meshbook) and the current one; any
+#    directory that holds an agent key (agent-key.pem / agent-key.json, or
+#    their .bak/.pending), at any depth above the file; the usual credential
+#    stores under home (CREDENTIAL_DIRS, CREDENTIAL_FILES); a file named like
+#    an agent or SSH private key anywhere; the Windows Startup folders.
+# 2. ROOTS: the path must be under MESHBOOK_MCP_FILE_ROOT (one or more
+#    directories, os.pathsep-separated) when that is set; otherwise under
+#    your home or the current directory (the current directory only when it
+#    is not a filesystem root or an ancestor of home: a client that launches
+#    the server from "/" or "C:\" would otherwise open every path).
+#    MESHBOOK_MCP_ALLOW_ANY_PATH=1 drops this layer only.
+# 3. Below the root, no hidden segment (a name starting with "."), and
+#    nothing in the per-user application data trees (AppData, %APPDATA%,
+#    %LOCALAPPDATA%, ~/Library; the system temp directory excepted). Naming
+#    such a directory in MESHBOOK_MCP_FILE_ROOT is the deliberate opt-out:
+#    the root itself may be hidden or in AppData, and the check starts below it.
+#
+# Comparisons ignore case (a case-insensitive filesystem would otherwise let
+# ~/.SSH through) and strip Windows' \\?\ prefix. The decision itself is the
+# pure function _verdict(), so tests run it on Windows and POSIX path forms
+# on any OS; fenced() feeds it this machine's real, resolved paths.
+
+#: One or more directories (os.pathsep-separated) the file tools may use;
+#: when set, home and the current directory are NOT implied.
+FILE_ROOT_ENV = "MESHBOOK_MCP_FILE_ROOT"
+
+#: Credential stores under the home directory: never, no opt-out.
+CREDENTIAL_DIRS: tuple[str, ...] = (
+    ".ssh", ".claude", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".password-store",
+    ".config/gh", ".config/gcloud", ".config/hub", ".config/rclone", ".local/share/keyrings",
+    ".meshbook",
+)
+#: Credential files directly under home: never, no opt-out.
+CREDENTIAL_FILES: tuple[str, ...] = (
+    ".claude.json", ".netrc", "_netrc", ".git-credentials", ".pypirc", ".npmrc",
+)
+#: File names refused anywhere: meshbook agent keys and SSH private keys.
+KEY_FILE_NAMES: frozenset[str] = frozenset({
+    "agent-key.pem", "agent-key.json",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk",
+})
+#: Marker files: a directory holding one of these is a seat's config dir.
+KEY_MARKERS: tuple[str, ...] = (
+    "agent-key.pem", "agent-key.json", "agent-key.pem.bak", "agent-key.pem.pending",
+    "agent-key.json.pending",
+)
+#: Windows Startup folders, relative to %APPDATA% and %PROGRAMDATA%.
+STARTUP_REL = ("Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+
+
 def _truthy(value: str | None) -> bool:
     return (value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _within(path: Path, root: Path) -> bool:
-    return path == root or root in path.parents
+def _plain(text: str) -> str:
+    """*text* without a Windows extended-length or device prefix."""
+    for prefix, repl in (("\\\\?\\UNC\\", "\\\\"), ("//?/UNC/", "//"), ("\\\\?\\", ""),
+                         ("//?/", ""), ("\\\\.\\", ""), ("//./", "")):
+        if text.startswith(prefix):
+            return repl + text[len(prefix):]
+    return text
+
+
+def _key(p: PurePath) -> tuple[str, ...]:
+    """Comparable parts: case-folded (refusing too much on a case-sensitive
+    filesystem is safe; refusing too little on a case-insensitive one is not),
+    separators normalised, the \\\\?\\ prefix gone."""
+    plain = type(p)(_plain(str(p)))
+    return tuple(part.casefold() for part in plain.parts)
+
+
+def _under(p: PurePath, root: PurePath) -> bool:
+    k, r = _key(p), _key(root)
+    return len(k) >= len(r) and k[: len(r)] == r
+
+
+def _below(p: PurePath, root: PurePath) -> tuple[str, ...]:
+    """The parts of *p* below *root* (as written, not folded)."""
+    plain = type(p)(_plain(str(p)))
+    return plain.parts[len(_key(root)):]
+
+
+@dataclass(frozen=True)
+class FencePolicy:
+    """Everything :func:`_verdict` needs, as pure paths of one flavour."""
+
+    roots: tuple[PurePath, ...]
+    explicit_roots: bool
+    allow_any: bool
+    config_dirs: tuple[PurePath, ...]
+    never_dirs: tuple[PurePath, ...]
+    never_files: tuple[PurePath, ...]
+    app_data: tuple[PurePath, ...]
+    temp: tuple[PurePath, ...] = ()
+
+
+def build_policy(
+    *,
+    home: PurePath,
+    cwd: PurePath,
+    config_dirs: Sequence[PurePath],
+    env: dict[str, str],
+    temp: Sequence[PurePath] = (),
+) -> FencePolicy:
+    """The fence for a machine described by these values (pure: no I/O).
+
+    *env* supplies MESHBOOK_MCP_FILE_ROOT, MESHBOOK_MCP_ALLOW_ANY_PATH,
+    APPDATA, LOCALAPPDATA and PROGRAMDATA. Every path is of *home*'s flavour.
+    """
+    flavour = type(home)
+    explicit = [flavour(_plain(x.strip())) for x in (env.get(FILE_ROOT_ENV) or "").split(
+        ";" if isinstance(home, PureWindowsPath) else ":") if x.strip()]
+    if explicit:
+        roots: list[PurePath] = [r for r in explicit if r.is_absolute()]
+    else:
+        roots = [home]
+        cwd_is_fs_root = len(_key(cwd)) <= 1
+        if not cwd_is_fs_root and not (_under(home, cwd) and _key(home) != _key(cwd)):
+            roots.append(cwd)
+    never_dirs = [home.joinpath(*d.split("/")) for d in CREDENTIAL_DIRS]
+    app_data = [home / "AppData", home / "Library"]
+    for var in ("APPDATA", "LOCALAPPDATA"):
+        if env.get(var):
+            app_data.append(flavour(_plain(env[var])))
+    for var in ("APPDATA", "PROGRAMDATA"):
+        if env.get(var):
+            never_dirs.append(flavour(_plain(env[var])).joinpath(*STARTUP_REL))
+    never_dirs.append(home.joinpath("AppData", "Roaming", *STARTUP_REL))
+    return FencePolicy(
+        roots=tuple(roots),
+        explicit_roots=bool(explicit),
+        allow_any=_truthy(env.get(ALLOW_ANY_PATH_ENV)),
+        config_dirs=tuple(config_dirs),
+        never_dirs=tuple(never_dirs),
+        never_files=tuple(home / f for f in CREDENTIAL_FILES),
+        app_data=tuple(app_data),
+        temp=tuple(temp),
+    )
+
+
+def _verdict(forms: Sequence[PurePath], policy: FencePolicy) -> tuple[str, str] | None:
+    """Why the target (given as each form it takes: as written, resolved)
+    is refused, as ``(code, reason)``, or None when it is allowed.
+
+    The first form is the one the roots are judged on (the resolved path,
+    so a link cannot carry the target out of the roots); the never-list and
+    the hidden-segment rule are applied to every form.
+    """
+    for form in forms:
+        for d in policy.config_dirs:
+            if _under(form, d):
+                return "never", (
+                    f"it is inside a meshbook config dir ({d}), which holds a seat's token and "
+                    "agent key"
+                )
+        for d in policy.never_dirs:
+            if _under(form, d):
+                return "never", f"it is inside {d}, a credential or start-up location"
+        for f in policy.never_files:
+            if _key(form) == _key(f):
+                return "never", f"{f} is a credential file"
+        if form.name.casefold() in KEY_FILE_NAMES:
+            return "never", f"{form.name!r} is the name of a private key file"
+    target = forms[0]
+    root = max((r for r in policy.roots if _under(target, r)), key=lambda r: len(_key(r)),
+               default=None)
+    if root is None and not policy.allow_any:
+        where = (
+            f"outside {FILE_ROOT_ENV} ({', '.join(str(r) for r in policy.roots) or 'none usable'})"
+            if policy.explicit_roots
+            else "outside your home directory and the current directory"
+        )
+        return "outside", where
+    for form in forms:
+        form_root = next((r for r in sorted(policy.roots, key=lambda r: -len(_key(r)))
+                          if _under(form, r)), None)
+        if form_root is not None:
+            below = _below(form, form_root)
+        else:  # MESHBOOK_MCP_ALLOW_ANY_PATH and no root: judge the whole path
+            below = type(form)(_plain(str(form))).parts[1:]
+        hidden = next((part for part in below if part.startswith(".") and part not in (".", "..")),
+                      None)
+        if hidden is not None:
+            return "hidden", f"{hidden!r} is a hidden name (often a credential or hook location)"
+        for d in policy.app_data:
+            if not _under(form, d) or any(_under(form, t) for t in policy.temp):
+                continue
+            if form_root is not None and policy.explicit_roots and _under(form_root, d):
+                continue
+            return "app_data", f"it is inside {d}, per-user application data"
+    return None
+
+
+def _has_key_marker(path: Path) -> Path | None:
+    """The nearest directory at or above *path*'s directory that holds an
+    agent key (a seat's config dir, wherever MESHBOOK_CONFIG_DIR put it)."""
+    for d in [path.parent, *path.parent.parents]:
+        for marker in KEY_MARKERS:
+            try:
+                if (d / marker).exists():
+                    return d
+            except OSError:
+                continue
+    return None
+
+
+def _machine_policy() -> FencePolicy:
+    def real(p: Path) -> Path:
+        p = p.expanduser()
+        try:
+            return Path(_plain(str(p.resolve())))
+        except OSError:
+            return Path(os.path.abspath(p))
+
+    cfg = [mb_config.config_dir(), *mb_config.candidate_dirs()]
+    config_dirs: list[PurePath] = []
+    for d in cfg:
+        for form in (Path(os.path.abspath(d.expanduser())), real(d)):
+            if form not in config_dirs:
+                config_dirs.append(form)
+    home = real(Path.home())
+    temps = [real(Path(tempfile.gettempdir()))]
+    env = dict(os.environ)
+    if env.get(FILE_ROOT_ENV):
+        env[FILE_ROOT_ENV] = os.pathsep.join(
+            str(real(Path(x.strip()))) for x in env[FILE_ROOT_ENV].split(os.pathsep) if x.strip()
+        )
+    pol = build_policy(home=home, cwd=real(Path.cwd()), config_dirs=config_dirs, env=env,
+                       temp=temps)
+    # The roots and the protected locations as their links resolve, too.
+    return FencePolicy(
+        roots=tuple(real(Path(r)) for r in pol.roots),
+        explicit_roots=pol.explicit_roots,
+        allow_any=pol.allow_any,
+        config_dirs=pol.config_dirs,
+        never_dirs=tuple({*pol.never_dirs, *(real(Path(d)) for d in pol.never_dirs)}),
+        never_files=tuple({*pol.never_files, *(real(Path(f)) for f in pol.never_files)}),
+        app_data=tuple({*pol.app_data, *(real(Path(d)) for d in pol.app_data)}),
+        temp=pol.temp,
+    )
 
 
 def fenced(path_str: str, *, purpose: str) -> Path:
-    """Resolve a path the model handed us and refuse the dangerous ones.
-
-    * Never inside the meshbook config dir: it holds the bearer token and
-      the agent private key, and ``attach_file`` would upload them to the
-      server (``download_attachment`` could overwrite them). No opt-out.
-    * Otherwise inside the user's home or the current directory, unless
-      ``MESHBOOK_MCP_ALLOW_ANY_PATH=1``.
+    """Resolve a path the model handed us, or refuse it (see the comment
+    above: never-list, roots, then no hidden or app-data segment below the
+    root). Refusals are ``path_not_allowed`` and say which opt-out exists.
 
     Stdio with a trusted local client is the only transport; this fence is
     the first half of what an HTTP transport would need (README).
@@ -565,28 +810,34 @@ def fenced(path_str: str, *, purpose: str) -> Path:
     text = str(path_str or "").strip()
     if not text:
         raise ToolError("bad_argument", f"{purpose}: path is empty.")
-    p = Path(text).expanduser()
+    p = Path(_plain(text)).expanduser()
     if not p.is_absolute():
         p = Path.cwd() / p
-    resolved = p.resolve()
-    cfg_dir = mb_config.config_dir().expanduser().resolve()
-    if _within(resolved, cfg_dir):
-        raise ToolError(
-            "path_not_allowed",
-            f"{purpose}: {resolved} is inside the meshbook config dir ({cfg_dir}), which holds "
-            "your token and agent key. The file tools never touch it.",
+    written = Path(os.path.abspath(p))   # ".." folded, links NOT followed
+    resolved = Path(_plain(str(p.resolve())))
+    policy = _machine_policy()
+    verdict = _verdict([resolved, written], policy)
+    if verdict is None:
+        holder = _has_key_marker(resolved)
+        if holder is not None:
+            verdict = ("never", f"{holder} holds an agent key, so it is a seat's config dir")
+    if verdict is None:
+        return resolved
+    kind, reason = verdict
+    if kind == "never":
+        tail = "The file tools never touch it; there is no opt-out."
+    elif kind == "outside":
+        tail = (
+            f"Use a path under one of those, set {FILE_ROOT_ENV}=<dir> in this server's "
+            f"environment to name the directories it may use, or {ALLOW_ANY_PATH_ENV}=1 to "
+            "allow any path (credential locations stay refused)."
         )
-    if _truthy(os.environ.get(ALLOW_ANY_PATH_ENV)):
-        return resolved
-    roots = [Path.home().resolve(), Path.cwd().resolve()]
-    if any(_within(resolved, r) for r in roots):
-        return resolved
-    raise ToolError(
-        "path_not_allowed",
-        f"{purpose}: {resolved} is outside your home directory and the current directory. "
-        f"Use a path under one of those, or set {ALLOW_ANY_PATH_ENV}=1 in this server's "
-        "environment to allow any path.",
-    )
+    else:
+        tail = (
+            f"To use it on purpose, name that directory in {FILE_ROOT_ENV} in this server's "
+            "environment (credential locations stay refused)."
+        )
+    raise ToolError("path_not_allowed", f"{purpose}: {resolved} is refused: {reason}. {tail}")
 
 
 #: The ONE filename sanitiser: the SDK's (0.8.0 carried its own copy here).
@@ -665,11 +916,17 @@ def write_new(target: Path, content: bytes, *, overwrite: bool) -> None:
 
 __all__ = [
     "ALLOW_ANY_PATH_ENV",
+    "CREDENTIAL_DIRS",
+    "CREDENTIAL_FILES",
+    "FILE_ROOT_ENV",
+    "FencePolicy",
+    "KEY_FILE_NAMES",
     "KID_PREFIX",
     "USER_AGENT",
     "VERSION",
     "aware_iso",
     "both_given",
+    "build_policy",
     "canon",
     "clear_set",
     "client",

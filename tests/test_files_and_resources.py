@@ -122,7 +122,7 @@ def test_download_cannot_follow_a_link_planted_under_the_safe_name(api, home_and
     overwrite=true download there (0.8.0 resolved the link and wrote through)."""
     import os
 
-    victim = home_and_cwd / ".bashrc"
+    victim = home_and_cwd / "notes.txt"   # not hidden: a hidden one is refused earlier (C-04)
     victim.write_bytes(b"precious")
     dl = home_and_cwd / "dl"
     dl.mkdir()
