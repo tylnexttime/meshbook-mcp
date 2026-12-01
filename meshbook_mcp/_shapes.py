@@ -254,6 +254,32 @@ def member_out(m: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def dm_out(d: dict[str, Any]) -> dict[str, Any]:
+    """A DM thread (``GET /api/meshes/{id}/dms``): ``dmWith`` names the other
+    person; the channel's own name is a canonical ``dm:uuid:uuid``."""
+    other = d.get("dmWith") if isinstance(d.get("dmWith"), dict) else {}
+    return {
+        "id": d.get("id"),
+        "with": other.get("displayName") or other.get("username"),
+        "withUserId": other.get("userId"),
+        "unread": d.get("unread", d.get("unreadCount")),
+    }
+
+
+def note_out(n: dict[str, Any]) -> dict[str, Any]:
+    """A note row (meshbook app/routers/notes.py ``_row``)."""
+    return {
+        "id": n.get("id"),
+        "entityType": n.get("entityType"),
+        "entityId": n.get("entityId"),
+        "text": n.get("bodyMd"),
+        "pinned": bool(n.get("isPinned")),
+        "authorUserId": n.get("authorUserId"),
+        "createdAt": n.get("createdAt"),
+        "updatedAt": n.get("updatedAt"),
+    }
+
+
 def search_hit_out(h: dict[str, Any]) -> dict[str, Any]:
     place = (
         ("DM" if h.get("channelType") == "dm" else "#" + (h.get("channelName") or "?"))

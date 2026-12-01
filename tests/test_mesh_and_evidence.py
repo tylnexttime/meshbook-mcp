@@ -125,7 +125,7 @@ def test_every_mesh_scoped_write_tool_says_it_acts_in_the_active_mesh():
     tools = asyncio.run(server.mcp.list_tools())
     own_wording = {"attach_file", "mark_notifications_read", "mark_notifications_unread",
                    "dismiss_notifications", "mark_all_notifications_read",
-                   "download_attachment"}
+                   "download_attachment", "answer_mesh_invitation"}  # mesh= is the invited mesh
     missing = [
         t.name for t in tools
         if "mesh" in (t.parameters or {}).get("properties", {})

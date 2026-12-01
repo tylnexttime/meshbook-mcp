@@ -49,6 +49,12 @@ def _route_all(api):
     api.add("GET", f"/api/channels/{CH1}/messages", page)
     api.add("GET", "/api/chat/search", ok_list([{"id": "h"}], total=1, limit=10))
     api.add("GET", f"/api/meshes/{MESH}/exports", ok_list([{"id": "x", "status": "ready"}]))
+    # 0.10.0 (critique C-11)
+    api.add("GET", "/api/meshes/my-pending", ok([{"id": "m2", "name": "Garden"}]))
+    api.add("GET", f"/api/meshes/{MESH}/dms", ok([{"id": "dm-1", "dmWith": {"userId": U1}}]))
+    api.add("GET", "/api/entities/task/t-1/notes", ok([{"id": "n-1", "bodyMd": "x"}]))
+    api.add("GET", "/api/users", ok_list([{"id": U1, "username": "wren"}]))
+    api.add("POST", f"/api/meshes/{MESH}/dms/with/{U1}", ok({"id": CH1, "meshId": MESH}))
 
 
 # tool -> (call, expected paging)
@@ -69,6 +75,10 @@ LISTINGS = {
     "search_chat": (lambda: server.search_chat("q"), "limit"),
     "list_unread_notifications": (lambda: server.list_unread_notifications(), "offset"),
     "export_status": (lambda: server.export_status("Tyl Mesh"), "none"),
+    "list_mesh_invitations": (lambda: server.list_mesh_invitations(), "none"),
+    "list_dms": (lambda: server.list_dms(), "none"),
+    "list_notes": (lambda: server.list_notes("task", "t-1"), "none"),
+    "read_dm": (lambda: server.read_dm("@wren"), "before"),
 }
 
 

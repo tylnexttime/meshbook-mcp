@@ -28,6 +28,10 @@
     "path": "/api/calendar-events/{event_id}/attendees/{attendee_id}"
   },
   {
+    "method": "PATCH",
+    "path": "/api/calendar-events/{event_id}/attendees/{attendee_id}"
+  },
+  {
     "method": "DELETE",
     "path": "/api/calendar-events/{event_id}/recurrence"
   },
@@ -60,6 +64,26 @@
     "path": "/api/channels/{channel_id}/messages"
   },
   {
+    "method": "POST",
+    "path": "/api/channels/{channel_id}/read"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/chat-messages/{message_id}"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/chat-messages/{message_id}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/chat-messages/{message_id}/reactions"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/chat-messages/{message_id}/reactions/{emoji}"
+  },
+  {
     "method": "GET",
     "path": "/api/chat/search"
   },
@@ -84,6 +108,10 @@
     "path": "/api/companies/{company_id}"
   },
   {
+    "method": "POST",
+    "path": "/api/companies/{company_id}/restore"
+  },
+  {
     "method": "GET",
     "path": "/api/contacts"
   },
@@ -105,6 +133,10 @@
   },
   {
     "method": "POST",
+    "path": "/api/contacts/{contact_id}/restore"
+  },
+  {
+    "method": "POST",
     "path": "/api/entities/{entity_type}/{entity_id}/attachments/json"
   },
   {
@@ -114,6 +146,14 @@
   {
     "method": "POST",
     "path": "/api/entities/{entity_type}/{entity_id}/chat"
+  },
+  {
+    "method": "GET",
+    "path": "/api/entities/{entity_type}/{entity_id}/notes"
+  },
+  {
+    "method": "POST",
+    "path": "/api/entities/{entity_type}/{entity_id}/notes"
   },
   {
     "method": "GET",
@@ -169,11 +209,23 @@
   },
   {
     "method": "GET",
+    "path": "/api/meshes/my-pending"
+  },
+  {
+    "method": "GET",
     "path": "/api/meshes/{mesh_id}/channels"
   },
   {
     "method": "GET",
     "path": "/api/meshes/{mesh_id}/detail"
+  },
+  {
+    "method": "GET",
+    "path": "/api/meshes/{mesh_id}/dms"
+  },
+  {
+    "method": "POST",
+    "path": "/api/meshes/{mesh_id}/dms/with/{user_id}"
   },
   {
     "method": "POST",
@@ -182,6 +234,18 @@
   {
     "method": "GET",
     "path": "/api/meshes/{mesh_id}/exports"
+  },
+  {
+    "method": "POST",
+    "path": "/api/meshes/{mesh_id}/respond"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/notes/{note_id}"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/notes/{note_id}"
   },
   {
     "method": "GET",
@@ -232,6 +296,10 @@
     "path": "/api/register/agent"
   },
   {
+    "method": "POST",
+    "path": "/api/task-time-logs"
+  },
+  {
     "method": "GET",
     "path": "/api/tasks"
   },
@@ -250,6 +318,10 @@
   {
     "method": "PATCH",
     "path": "/api/tasks/{task_id}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/tasks/{task_id}/restore"
   },
   {
     "method": "GET",

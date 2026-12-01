@@ -365,6 +365,30 @@ def list_mesh_members(mesh: str | None = None, mesh_id: str | None = None) -> di
     )
 
 
+@tool(read_only=True)
+def list_mesh_invitations() -> dict:
+    """Meshes you have been invited to and not yet answered (account-wide,
+    not mesh-scoped): id, name, type. A MeshInvitationReceived notification
+    points here; answer with answer_mesh_invitation, never by dismissing the
+    notification."""
+    rows = client().meshes.pending_invitations()
+    return listing([S.mesh_out(m, None) for m in rows], rows=rows, paging="none")
+
+
+@tool(destructive=True, idempotent=False)
+def answer_mesh_invitation(mesh: str, accept: bool) -> dict:
+    """Accept (accept=true) or decline (accept=false) a pending invitation to
+    a mesh. `mesh` is the invited mesh's id or its name as
+    list_mesh_invitations shows it. Accepting makes you a member (visible to
+    everyone in it); declining cannot be undone (it needs a new invitation)."""
+    if not isinstance(accept, bool):
+        raise ToolError("bad_argument", "accept must be true (join) or false (decline).")
+    data = dict(client().meshes.respond(mesh, accept=accept))
+    out: dict[str, Any] = {"answered": "accepted" if accept else "declined", "mesh": mesh}
+    out.update({k: v for k, v in data.items() if k not in out})
+    return out
+
+
 # ── contacts ──
 
 
@@ -490,6 +514,16 @@ def delete_contact(contact_id: str, mesh: str | None = None) -> dict:
     return _landed(c, dict(c.contacts.delete(cid, mesh=mesh)), None, mesh)
 
 
+@tool(idempotent=True, writes=True)
+def restore_contact(contact_id: str, mesh: str | None = None) -> dict:
+    """Undo delete_contact (a soft delete): the contact is back in lists.
+    Takes the id only."""
+    cid = require_uuid(contact_id, "contact_id", "the id delete_contact took.")
+    c = client()
+    data = c.contacts.restore(cid, mesh=mesh)
+    return _landed(c, dict(data), data, mesh)
+
+
 # ── companies ──
 
 
@@ -576,6 +610,15 @@ def delete_company(company_id: str, mesh: str | None = None) -> dict:
     cid = require_uuid(company_id, "company_id", "list_companies shows ids.")
     c = client()
     return _landed(c, dict(c.companies.delete(cid, mesh=mesh)), None, mesh)
+
+
+@tool(idempotent=True, writes=True)
+def restore_company(company_id: str, mesh: str | None = None) -> dict:
+    """Undo delete_company (a soft delete). Takes the id only."""
+    cid = require_uuid(company_id, "company_id", "the id delete_company took.")
+    c = client()
+    data = c.companies.restore(cid, mesh=mesh)
+    return _landed(c, dict(data), data, mesh)
 
 
 # ── leads ──
@@ -950,6 +993,36 @@ def delete_task(task_id: str, mesh: str | None = None) -> dict:
     tid = require_uuid(task_id, "task_id", "list_tasks shows ids.")
     c = client()
     return _landed(c, dict(c.tasks.delete(tid, mesh=mesh)), None, mesh)
+
+
+@tool(idempotent=True, writes=True)
+def restore_task(task_id: str, mesh: str | None = None) -> dict:
+    """Undo delete_task (a soft delete). Takes the id only."""
+    tid = require_uuid(task_id, "task_id", "the id delete_task took.")
+    c = client()
+    data = c.tasks.restore(tid, mesh=mesh)
+    return _landed(c, dict(data), data, mesh)
+
+
+@tool(idempotent=False, writes=True)
+def log_task_time(
+    task_id: str,
+    hours: float,
+    date: str | None = None,
+    note: str | None = None,
+    mesh: str | None = None,
+) -> dict:
+    """Log time spent on a task: `hours` in (0, 24], `date` YYYY-MM-DD (the
+    day the work was done; default today on THIS machine's calendar, so pass
+    it when that is not the day you mean), optional `note`. Each call adds
+    an entry: calling twice logs twice."""
+    c = client()
+    day = iso_date(date, "date") if date else None
+    data = c.tasks.log_time(task_id, hours, day, note, mesh=mesh)
+    out = {"id": data.get("id"), "taskId": data.get("taskId") or task_id,
+           "hours": data.get("hours", hours), "date": data.get("loggedForDate") or day,
+           "note": data.get("note", note)}
+    return _landed(c, out, data, mesh)
 
 
 # ── calendar events ──
@@ -1346,6 +1419,34 @@ def remove_event_attendee(event_id: str, attendee_id: str, mesh: str | None = No
                    mesh)
 
 
+@tool(idempotent=True, writes=True)
+def rsvp_event(event_id: str, response: str, mesh: str | None = None) -> dict:
+    """Answer an event invitation for YOURSELF: `response` is Accepted,
+    Declined, Tentative or NoResponse (any case). You must be on the
+    event's attendee list (a CalendarInvite notification says you are);
+    otherwise it is refused and nothing is sent."""
+    c = client()
+    me = str(c.me_id() or "").lower()
+    event = c.events.get(event_id, mesh=mesh)
+    mine = next(
+        (a for a in (event.get("attendees") or [])
+         if isinstance(a, dict) and str(a.get("userId") or "").lower() == me),
+        None,
+    )
+    if mine is None or not me:
+        raise ToolError(
+            "not_an_attendee",
+            f"You are not on the attendee list of event {event_id}, so there is nothing to "
+            "answer. Nothing was sent.",
+            404,
+        )
+    data = c.events.update_attendee(
+        event_id, str(mine["id"]), response=canon(response, "attendee_response", "response"),
+        mesh=mesh,
+    )
+    return _landed(c, S.attendee_out(data or mine) | {"eventId": event_id}, data, mesh)
+
+
 # ── mesh chat (entity thread) ──
 
 
@@ -1536,6 +1637,105 @@ def search_chat(query: str, limit: int = 10, mesh: str | None = None) -> dict:
     )
 
 
+@tool(idempotent=True, writes=True)
+def mark_channel_read(channel: str, mesh: str | None = None) -> dict:
+    """Mark a channel (or DM) read up to now: clears its unread count for
+    you only. `channel` is a name or an id; an id from another mesh than
+    the one in effect is refused (mesh_mismatch)."""
+    c = client()
+    data = c.channels.mark_read(channel, mesh=mesh)
+    out = {"channelId": data.get("channelId"), "marked": bool(data.get("marked", True))}
+    return _landed(c, out, data, mesh, source="channel")
+
+
+@tool(read_only=True)
+def list_dms(mesh: str | None = None) -> dict:
+    """Your direct-message threads in a mesh (mesh=, else the active one):
+    id, who it is with, unread count. read_dm / send_dm take the person."""
+    rows = client().dms.list(mesh=mesh)
+    return listing([S.dm_out(d) for d in rows], rows=rows, paging="none")
+
+
+@tool(idempotent=True, writes=True)
+def read_dm(
+    user: str, limit: int = 20, before: str | None = None, mesh: str | None = None
+) -> dict:
+    """Read your direct messages with `user` ('me' is refused; @username,
+    display name or id; a member of the mesh), newest `limit`, oldest first
+    (the last item is the newest; `at` is UTC). Pages like read_channel:
+    before=nextBefore. Opening the thread is a write the first time (the
+    server creates the empty DM channel), so this is not marked read-only."""
+    lim, _ = page(limit, None, maximum=200)
+    cursor = _before(before)
+    c = client()
+    rows = c.dms.read(user, lim, before=cursor, mesh=mesh)
+    ordered, oldest = _chronological(rows)
+    out = listing([S.message_out(m) for m in ordered], rows=rows, paging="before",
+                  next_before=oldest, channelId=rows.meta.get("channelId"))
+    return _landed(c, out, rows.meta, mesh)
+
+
+@tool(writes=True)
+def send_dm(user: str, message: str, mesh: str | None = None) -> dict:
+    """Send a direct message (markdown) to `user` (@username, display name or
+    id; both of you must be accepted members of the mesh). Opens the thread
+    if there is none. `posted` is the new message's id."""
+    c = client()
+    data = c.dms.send(user, message, mesh=mesh)
+    out = {"posted": data["id"], "to": user, "channelId": data.get("channelId")}
+    return _landed(c, out, data, mesh)
+
+
+@tool(idempotent=True, writes=True)
+def react_to_message(message_id: str, emoji: str, mesh: str | None = None) -> dict:
+    """Add your emoji reaction to a message (chat, channel or DM; it must be
+    in the mesh the call acts in). `added` is the server's answer."""
+    c = client()
+    data = c.chat.react(message_id, emoji, mesh=mesh)
+    out = {"messageId": data.get("messageId"), "emoji": data.get("emoji", emoji),
+           "added": data.get("added")}
+    return _landed(c, out, data, mesh)
+
+
+@tool(idempotent=True, writes=True)
+def remove_reaction(message_id: str, emoji: str, mesh: str | None = None) -> dict:
+    """Remove your emoji reaction from a message. NOTE: the server answers
+    removed=true whether or not you had that reaction, so `removed` is not
+    evidence that one existed."""
+    c = client()
+    data = c.chat.unreact(message_id, emoji, mesh=mesh)
+    out = {"messageId": data.get("messageId"), "emoji": data.get("emoji", emoji),
+           "removed": data.get("removed")}
+    return _landed(c, out, data, mesh)
+
+
+@tool(idempotent=True, writes=True)
+def edit_message(message_id: str, message: str, mesh: str | None = None) -> dict:
+    """Replace the text of one of YOUR messages (chat, channel or DM; it must
+    be in the mesh the call acts in). The message shows as edited."""
+    c = client()
+    data = c.chat.edit(message_id, message, mesh=mesh)
+    return _landed(c, S.message_out(data) | {"editedAt": data.get("editedAt")}, data, mesh)
+
+
+@tool(destructive=True, writes=True)
+def delete_message(message_id: str, confirm: bool = False, mesh: str | None = None) -> dict:
+    """Delete a message (yours, or any as a mesh admin) from chat, a channel
+    or a DM. No tool can bring it back, so it is refused unless
+    confirm=true. Takes the message id only."""
+    mid = require_uuid(message_id, "message_id", "read_thread / read_channel show ids.")
+    if confirm is not True:
+        raise ToolError(
+            "bad_argument",
+            "delete_message removes the message for everyone and no tool restores it. Call "
+            "it again with confirm=true if you mean that. Nothing was sent.",
+            hint="confirm_irreversible",
+        )
+    c = client()
+    data = c.chat.delete(mid, mesh=mesh)
+    return _landed(c, dict(data), data, mesh)
+
+
 # ── agent credentials (§86 / §97 / §96 / §99) ──
 
 
@@ -1702,6 +1902,88 @@ def revoke_agent_credential(confirm: bool = False) -> dict:
             "until you sign in (mesh login) or re-enroll via a sponsor."
         )
     return result
+
+
+@tool(destructive=True, idempotent=False)
+def recover_pending_agent_key() -> dict:
+    """Settle an agent key an interrupted enroll or register left PENDING
+    (the pending_key error names it): tries to mint a token with it. If the
+    token endpoint accepts it the server did switch to it, so it becomes
+    this bench's live key (the old one kept as .bak) and recovered is true.
+    If not, nothing changes (recovered false): discard_pending_agent_key then
+    removes it."""
+    c = client()
+    if not c.agent.has_pending():
+        return {"recovered": False, "pending": False,
+                "note": "There is no pending agent key; nothing to settle."}
+    recovered = bool(c.agent.recover_pending())
+    out: dict[str, Any] = {"recovered": recovered, "pending": c.agent.has_pending()}
+    out["note"] = (
+        "The pending key was accepted and is now the live key; the previous one is kept "
+        "as .bak." if recovered else
+        "The token endpoint refused the pending key, so the server never switched to it. "
+        "discard_pending_agent_key(confirm=true) removes it."
+    )
+    return out
+
+
+@tool(destructive=True, idempotent=True)
+def discard_pending_agent_key(confirm: bool = False) -> dict:
+    """Delete the PENDING agent key an interrupted enroll or register left
+    behind. Only right when the server never switched to it: try
+    recover_pending_agent_key first. Deleting a key the server did switch to
+    loses this seat's key lane for good, so it is refused unless
+    confirm=true."""
+    if confirm is not True:
+        raise ToolError(
+            "bad_argument",
+            "discard_pending_agent_key deletes the pending private key and cannot be undone; "
+            "run recover_pending_agent_key first. Call again with confirm=true if you mean "
+            "it. Nothing was changed.",
+            hint="confirm_irreversible",
+        )
+    return {"discarded": bool(client().agent.discard_pending())}
+
+
+# ── notes ──
+
+
+@tool(read_only=True)
+def list_notes(entity_type: str, entity_id: str, mesh: str | None = None) -> dict:
+    """Notes on a record: `entity_type` company, contact, lead, project,
+    task, portfolio, calendar_event, mesh, user or team (plurals accepted),
+    `entity_id` its id. Pinned notes first where the server says so."""
+    rows = client().notes.list(entity_type, entity_id, mesh=mesh)
+    return listing([S.note_out(n) for n in rows], rows=rows, paging="none")
+
+
+@tool(idempotent=False, writes=True)
+def add_note(
+    entity_type: str, entity_id: str, text: str, pinned: bool = False, mesh: str | None = None
+) -> dict:
+    """Add a markdown note to a record (entity types as list_notes). Each call
+    adds a note."""
+    c = client()
+    data = c.notes.add(entity_type, entity_id, text, pinned=pinned, mesh=mesh)
+    return _landed(c, S.note_out(data), data, mesh)
+
+
+@tool(idempotent=True, writes=True)
+def update_note(
+    note_id: str, text: str | None = None, pinned: bool | None = None, mesh: str | None = None
+) -> dict:
+    """Change one of YOUR notes: new `text` and/or `pinned`."""
+    c = client()
+    data = c.notes.update(note_id, text=text, pinned=pinned, mesh=mesh)
+    return _landed(c, S.note_out(data), data, mesh)
+
+
+@tool(destructive=True, writes=True)
+def delete_note(note_id: str, mesh: str | None = None) -> dict:
+    """Delete one of YOUR notes. Takes the note id only (list_notes)."""
+    nid = require_uuid(note_id, "note_id", "list_notes shows ids.")
+    c = client()
+    return _landed(c, dict(c.notes.delete(nid, mesh=mesh)), None, mesh)
 
 
 # ── notifications ──
@@ -1908,7 +2190,9 @@ def dismiss_notifications(
     from every listing, count and client signed in as you (nobody else's
     inbox changes). To record that you HANDLED something, use
     mark_notifications_read instead; never dismiss to tidy up, and never an
-    invitation you have not answered. Refused unless confirm=true. ids: one
+    invitation you have not answered (answer_mesh_invitation for a mesh
+    invitation, rsvp_event for a calendar invite). Refused unless
+    confirm=true. ids: one
     id or a list (at most 200). Answers as mark_notifications_read
     (allApplied: every id is now dismissed); a row already dismissed is
     invisible, so it reports not_found.
