@@ -48,10 +48,12 @@ is the server checkout and `../meshbook-sdk` the SDK.
 The workflow runs with `permissions: contents: read`; only the publish job
 adds `id-token: write`. The distribution is built ONCE, smoke-tested as an
 installed wheel, and the publish job uploads exactly that artefact. Actions
-are still pinned by major tag. To pin them by commit SHA, look each SHA up in
-the action's own repository at release time (the commit the tag points to)
-and write it with the tag in a comment; Dependabot then keeps them current.
-Never write a SHA that was not looked up.
+are pinned by commit SHA, with the release tag in a comment (since
+01/12/2026); Dependabot proposes the updates as pull requests. When changing a
+pin by hand, look the SHA up in the action's own repository (the commit the
+release tag points to). Never write a SHA that was not looked up. A major bump
+of upload-artifact or download-artifact must move both together, and is only
+proven by a tag run, because pull-request CI never reaches the publish job.
 
 ## 4. Tag and publish
 
