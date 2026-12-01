@@ -49,7 +49,7 @@ Changelog = "https://github.com/tylnexttime/meshbook-mcp/blob/main/CHANGELOG.md"
 Issues = "https://github.com/tylnexttime/meshbook-mcp/issues"
 
 [project.scripts]
-meshbook-mcp = "meshbook_mcp.server:main"
+meshbook-mcp = "meshbook_mcp._entry:main"
 
 [project.optional-dependencies]
 dev = [

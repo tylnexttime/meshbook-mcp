@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import re
+import sys
 import warnings
 from typing import Any
 
@@ -51,6 +52,7 @@ from meshbook_mcp._core import (
     VERSION,
     Overrides,
     ToolError,
+    _StderrLine,
     aware_iso,
     both_given,
     canon,
@@ -1973,6 +1975,78 @@ LOG_LEVEL_ENV = "FASTMCP_LOG_LEVEL"
 RICH_LOGGING_ENV = "FASTMCP_ENABLE_RICH_LOGGING"
 
 
+#: The one transport this server runs on (critique C-03).
+TRANSPORT = "stdio"
+TRANSPORT_ENV = "FASTMCP_TRANSPORT"
+#: Set to 1/true to log every SDK request (method, path, mesh, lane, status;
+#: never a header, token, query value or body) on stderr (critique C-21).
+DEBUG_ENV = "MESHBOOK_MCP_DEBUG"
+
+
+class TransportRefused(RuntimeError):
+    """Something asked for a transport other than stdio; nothing was started."""
+
+
+def _stdio_only() -> None:
+    """Refuse to start when anything asks for a transport other than stdio.
+
+    0.9.0 called ``mcp.run()`` with no transport, so FastMCP took it from its
+    settings: ``FASTMCP_TRANSPORT`` in the environment, or a ``.env`` in the
+    launch directory, served every tool (with the seat's credential, and no
+    authentication in front) over HTTP. ``serve()`` now passes
+    ``transport="stdio"`` explicitly, ``meshbook_mcp/__init__.py`` keeps a
+    stray ``.env`` from being read at all, and an explicit request for
+    another transport is refused rather than silently overridden, so the
+    operator learns that it was not honoured.
+    """
+    asked = [(TRANSPORT_ENV, os.environ.get(TRANSPORT_ENV))]
+    asked.append(("FastMCP's settings", getattr(fastmcp.settings, "transport", TRANSPORT)))
+    for source, value in asked:
+        if value is not None and str(value).strip().lower() != TRANSPORT:
+            raise TransportRefused(
+                f"{source} asks for transport {str(value)!r}, but meshbook-mcp serves its tools "
+                "(with this seat's credential) over stdio only, to a trusted local client. "
+                f"Unset {TRANSPORT_ENV} (and FASTMCP_ENV_FILE if it points at a file that sets "
+                "it). Nothing was started."
+            )
+
+
+def _set_setting(name: str, value: Any) -> None:
+    """Set a FastMCP setting, but never fail the start over one (critique C-31).
+
+    fastmcp is capped at the tested minor in pyproject.toml; this guard is
+    for a bench that ends up with another one anyway. A renamed setting
+    loses only its quiet default, and tests/test_stderr.py checks every
+    name against the installed fastmcp, so CI sees a rename first.
+    """
+    if not hasattr(fastmcp.settings, name):
+        return
+    try:
+        setattr(fastmcp.settings, name, value)
+    except Exception:  # pragma: no cover - a validator that changed its mind
+        pass
+
+
+def _sdk_logging() -> None:
+    """Show meshbook-sdk's own log lines on stderr, one line each.
+
+    meshbook-sdk 0.4.4 gives its ``meshbook`` logger a NullHandler (critique
+    C-39), so the WARNING it logs when the agent lane falls back to the
+    stored bearer would no longer reach the only log a stdio server has.
+    This puts it back, at WARNING; ``MESHBOOK_MCP_DEBUG=1`` adds the SDK's
+    per-request DEBUG and per-retry INFO lines (C-21), which the SDK writes
+    without any header, token, query value or body.
+    """
+    sdk_log = logging.getLogger("meshbook")
+    if any(isinstance(h, _StderrLine) for h in sdk_log.handlers):
+        return
+    handler = _StderrLine()
+    handler.setFormatter(logging.Formatter("meshbook-mcp sdk %(levelname)s: %(message)s"))
+    sdk_log.addHandler(handler)
+    debug = (os.environ.get(DEBUG_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+    sdk_log.setLevel(logging.DEBUG if debug else logging.WARNING)
+
+
 def _run_options() -> dict[str, Any]:
     """Keep stdio's stderr quiet (field note 8, Alder 2026-10-19).
 
@@ -1992,23 +2066,37 @@ def _run_options() -> dict[str, Any]:
     Called from :func:`main` only: importing this module changes nothing.
     """
     if UPDATE_CHECK_ENV not in os.environ:
-        fastmcp.settings.check_for_updates = "off"
+        _set_setting("check_for_updates", "off")
     rich_set = RICH_LOGGING_ENV in os.environ
     level_set = LOG_LEVEL_ENV in os.environ
     if not (rich_set and level_set):
         from fastmcp.utilities.logging import configure_logging
 
         if not rich_set:
-            fastmcp.settings.enable_rich_logging = False
+            _set_setting("enable_rich_logging", False)
         if not level_set:
-            fastmcp.settings.log_level = "WARNING"
-        configure_logging(level=fastmcp.settings.log_level)
+            _set_setting("log_level", "WARNING")
+        configure_logging(level=getattr(fastmcp.settings, "log_level", "WARNING"))
     return {} if BANNER_ENV in os.environ else {"show_banner": False}
 
 
+def serve() -> None:
+    """Run the server: stdio, the only transport (see README and C-03)."""
+    try:
+        _stdio_only()
+    except TransportRefused as e:
+        print(f"meshbook-mcp: {e}", file=sys.stderr)
+        raise SystemExit(2) from None
+    _sdk_logging()
+    mcp.run(transport=TRANSPORT, **_run_options())
+
+
 def main() -> None:
-    """Console entry point — stdio transport, the only one (see README)."""
-    mcp.run(**_run_options())
+    """Console entry point: ``--version`` / ``--help`` print and exit; the
+    SDK is checked; then :func:`serve` (stdio only). See ``_entry.main``."""
+    from meshbook_mcp._entry import main as _main
+
+    _main()
 
 
 if __name__ == "__main__":
