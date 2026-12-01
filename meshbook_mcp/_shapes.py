@@ -257,7 +257,8 @@ def member_out(m: dict[str, Any]) -> dict[str, Any]:
 def dm_out(d: dict[str, Any]) -> dict[str, Any]:
     """A DM thread (``GET /api/meshes/{id}/dms``): ``dmWith`` names the other
     person; the channel's own name is a canonical ``dm:uuid:uuid``."""
-    other = d.get("dmWith") if isinstance(d.get("dmWith"), dict) else {}
+    raw = d.get("dmWith")
+    other: dict[str, Any] = raw if isinstance(raw, dict) else {}
     return {
         "id": d.get("id"),
         "with": other.get("displayName") or other.get("username"),

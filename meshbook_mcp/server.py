@@ -29,7 +29,7 @@ import os
 import re
 import sys
 import warnings
-from typing import Any
+from typing import Any, Literal
 
 import fastmcp
 import meshbook
@@ -2534,7 +2534,7 @@ RICH_LOGGING_ENV = "FASTMCP_ENABLE_RICH_LOGGING"
 
 
 #: The one transport this server runs on (critique C-03).
-TRANSPORT = "stdio"
+TRANSPORT: Literal["stdio"] = "stdio"
 TRANSPORT_ENV = "FASTMCP_TRANSPORT"
 #: Set to 1/true to log every SDK request (method, path, mesh, lane, status;
 #: never a header, token, query value or body) on stderr (critique C-21).

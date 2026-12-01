@@ -396,7 +396,7 @@ def listing(
         # 2026-10-19 ok_page shape and for a page the SDK cut itself. 0.8.0
         # guessed from which meta keys were present ("offset" alone was
         # enough), so a page-length total could be reported as the total.
-        if src.total_exact:
+        if src.total_exact and src.total is not None:
             total = src.total
             more = total > src.next_offset
         elif src.total is None and limit is None:
